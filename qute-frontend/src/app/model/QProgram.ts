@@ -1,7 +1,6 @@
-import { Mutant } from "./Mutant"
-import { MutantCycle } from "./MutantCycle"
 import { QCircuit } from "./QCircuit"
 import { QCode } from "./QCode"
+import { Generator } from "./Generator"
 
 export class QProgram {
     id: String = crypto.randomUUID()
@@ -12,6 +11,8 @@ export class QProgram {
     inputQubits?: string
     qCircuit: QCircuit
     shots?: number
+    generator?: Generator | null = null
+    expressions?: any[] = []
 
 
 
@@ -35,16 +36,15 @@ export class QProgram {
     }
 
     getQubits() {
-        if (this.qubits == -1) {
-            // Verificar si quirkCode existe y tiene la estructura correcta
-            if (!this.qCircuit.quirkCode || !this.qCircuit.quirkCode.cols || this.qCircuit.quirkCode.cols.length == 0)
-                return 0; // Retornar 0 en lugar de -1 para circuitos sin código
-            let columns = this.qCircuit.quirkCode.cols
-            for (let i = 0; i < columns.length; i++)
-                if (columns[i].length > this.qubits)
-                    this.qubits = columns[i].length
+        const quirkCount = QCircuit.countQubitsFromQuirk(this.qCircuit?.quirkCode);
+        if (this.qubits <= 0 || quirkCount > this.qubits) {
+            this.qubits = quirkCount;
         }
-        return this.qubits
+        const finalQubits = this.qubits > 0 ? this.qubits : 0;
+        if (this.qCircuit) {
+            this.qCircuit.qbits = finalQubits;
+        }
+        return finalQubits;
     }
 
     buildFromQiskitCode(code: string) {

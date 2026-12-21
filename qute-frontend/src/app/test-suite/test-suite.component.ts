@@ -1,8 +1,7 @@
 import { Component, OnInit, OnDestroy } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
-import { Subscription, throwError, Observable } from 'rxjs';
+import { Subscription, throwError, Observable, combineLatest } from 'rxjs';
 import { tap } from 'rxjs';
-import { AppComponent } from '../app.component';
 import { ManagerService } from '../services/manager.service';
 import { ReperService } from '../services/reper.service';
 import { QuteExecutionService } from '../services/qute-execution.service';
@@ -25,10 +24,12 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
   suiteIndex: number = 0;
 
   // Test Suite fields
+  readonly SUPPORTED_INPUT_STATES: string[] = ['0', '1'];
   shots: number = 1024;
   errorRange: number = 5.0;
   testCases: any[] = [];
-  testSuiteType: 'DETERMINISTIC' | 'STOCHASTIC' = 'DETERMINISTIC';
+  testSuiteType: 'DETERMINISTIC' | 'STOCHASTIC' | 'HYBRID' = 'DETERMINISTIC';
+  stochasticInitValuesStr: string = '';
 
   // Qubit fields (loaded from project)
   inputQubitsStr: string = '';
@@ -40,6 +41,7 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
   isRunningTests: boolean = false;
   deterministicVerdicts: any[] = [];
   stochasticResults: any[] = [];
+  hybridResults: any[] = [];
   testRunSuccess: boolean = false;
 
   // Converter
@@ -50,6 +52,7 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
   activeSection: 'config' | 'results' = 'config';
 
   private subscription = new Subscription();
+  private attemptedReloadForId: string | null = null;
 
   constructor(
     private route: ActivatedRoute,
@@ -72,33 +75,27 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
     );
 
     this.subscription.add(
-      this.route.paramMap.subscribe(params => {
+      combineLatest([this.route.paramMap, this.manager.projects$]).subscribe(([params, projects]) => {
         const projectId = params.get('projectId');
         const suiteIndexParam = params.get('suiteIndex');
-        if (suiteIndexParam !== null) {
-          this.suiteIndex = parseInt(suiteIndexParam, 10) || 0;
-        } else {
-          this.suiteIndex = 0;
-        }
+        this.suiteIndex = suiteIndexParam !== null ? (parseInt(suiteIndexParam, 10) || 0) : 0;
 
-        if (projectId) {
-          this.subscription.add(
-            this.manager.projects$.subscribe(projects => {
-              const found = projects.find(p => p.id === projectId);
-              if (found) {
-                if (this.manager.selectedProject !== found) {
-                  this.manager.setselectedProject(found);
-                } else {
-                  this.loadFromProject();
-                }
-              } else {
-                const email = sessionStorage.getItem('email');
-                if (email && !this.manager.loadingProjects) {
-                  this.manager.loadProjects(email, true).subscribe();
-                }
-              }
-            })
-          );
+        if (!projectId) return;
+
+        const found = projects.find(p => p.id === projectId);
+        if (found) {
+          this.attemptedReloadForId = null;
+          if (this.manager.selectedProject !== found) {
+            this.manager.setselectedProject(found);
+          } else {
+            this.loadFromProject();
+          }
+        } else {
+          const email = sessionStorage.getItem('email');
+          if (email && !this.manager.loadingProjects && this.attemptedReloadForId !== projectId) {
+            this.attemptedReloadForId = projectId;
+            this.subscription.add(this.manager.loadProjects(email, true).subscribe());
+          }
         }
       })
     );
@@ -111,10 +108,17 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
   loadFromProject() {
     if (!this.project) return;
 
+    const totalQubits = Math.max(1, this.project.qProgram?.getQubits?.() || 2);
+    const defaultQubitsCsv = Array.from({ length: totalQubits }, (_, i) => i).join(',');
+
     const rawInputs = this.project.qProgram.inputQubits;
-    this.inputQubitsStr = Array.isArray(rawInputs) ? rawInputs.join(',') : (rawInputs !== null && rawInputs !== undefined ? String(rawInputs) : '0,1');
+    const rawInputsStr = Array.isArray(rawInputs) ? rawInputs.join(',') : (rawInputs !== null && rawInputs !== undefined ? String(rawInputs) : '');
+    this.inputQubitsStr = rawInputsStr.trim() !== '' ? rawInputsStr : defaultQubitsCsv;
+
     const rawOutputs = this.project.qProgram.outputQubits;
-    this.outputQubitsStr = Array.isArray(rawOutputs) ? rawOutputs.join(',') : (rawOutputs !== null && rawOutputs !== undefined ? String(rawOutputs) : '0,1');
+    const rawOutputsStr = Array.isArray(rawOutputs) ? rawOutputs.join(',') : (rawOutputs !== null && rawOutputs !== undefined ? String(rawOutputs) : '');
+    this.outputQubitsStr = rawOutputsStr.trim() !== '' ? rawOutputsStr : defaultQubitsCsv;
+
     this.shots = this.project.qProgram.shots || 1024;
 
     const selectedInputs = (this.inputQubitsStr || '').split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
@@ -134,58 +138,132 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
       } catch {
         this.quirkCodeText = '';
       }
+    } else {
+      const firstCode = this.project.qProgram?.qCodes?.[0]?.code;
+      if (firstCode && firstCode.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(firstCode);
+          this.quirkCodeText = JSON.stringify(parsed, null, 2);
+          this.project.qProgram.qCircuit.quirkCode = parsed;
+          this.project.qProgram.qCircuit.textQuirkCode = this.quirkCodeText;
+        } catch {
+          this.quirkCodeText = '';
+        }
+      } else {
+        this.quirkCodeText = '';
+      }
     }
 
-    if (this.project.qProgram?.qCodes?.length > 0) {
-      this.circuitCode = this.project.qProgram.qCodes[0].code || '';
-    }
+    // Always convert fresh from quirkCodeText so custom gates/changes are never stale
+    this.circuitCode = '';
 
     // Load TestSuite at suiteIndex
     if (this.project.testSuites && this.project.testSuites.length > this.suiteIndex) {
       const suite = this.project.testSuites[this.suiteIndex];
-      this.errorRange = suite.error_range || 5.0;
+      this.errorRange = (suite.error_range !== undefined && suite.error_range !== null) ? suite.error_range : 5.0;
 
       if (suite.testCases && suite.testCases.length > 0) {
-        this.testSuiteType = (suite.testCases[0].type as 'DETERMINISTIC' | 'STOCHASTIC') || 'DETERMINISTIC';
-        const loadedCases: any[] = [];
-        suite.testCases.forEach((tc: any) => {
-          if (tc.type === 'DETERMINISTIC') {
-            loadedCases.push({
-              id: tc.id || crypto.randomUUID(),
-              type: 'DETERMINISTIC',
-              input: Array.isArray(tc.entryValues) ? tc.entryValues.join(',') : '',
-              expected: Array.isArray(tc.expectedValues) ? tc.expectedValues.join(',') : ''
-            });
-          } else {
+        const firstType = suite.testCases[0].type;
+        const isHybridSaved = suite.testCases.some((tc: any) =>
+          tc.type === 'HYBRID' ||
+          (tc.type === 'STOCHASTIC' && tc.probabilityDistribution && Object.keys(tc.probabilityDistribution).some(k => k.includes('->')))
+        );
+
+        if (isHybridSaved) {
+          this.testSuiteType = 'HYBRID';
+          const hybridMap = new Map<string, { id: string; type: 'HYBRID'; input: string; outputs: any[] }>();
+
+          suite.testCases.forEach((tc: any) => {
             const dist = tc.probabilityDistribution || {};
             const keys = Object.keys(dist);
+            const fallbackInput = Array.isArray(tc.entryValues) && tc.entryValues.length > 0
+              ? tc.entryValues.join(',')
+              : Array(this.getInputQubitsCount()).fill('0').join(',');
+
             keys.forEach(k => {
-              const cleanKey = k.replace('[', '').replace(']', '');
-              loadedCases.push({
-                id: tc.id || crypto.randomUUID(),
-                type: 'STOCHASTIC',
-                expected: cleanKey,
-                probability: dist[k]
+              let inStr = fallbackInput;
+              let outStr = k.replace(/\[/g, '').replace(/\]/g, '');
+              if (k.includes('->')) {
+                const [inPart, outPart] = k.split('->');
+                inStr = inPart.replace(/\[/g, '').replace(/\]/g, '').trim();
+                outStr = outPart.replace(/\[/g, '').replace(/\]/g, '').trim();
+              }
+              if (!hybridMap.has(inStr)) {
+                hybridMap.set(inStr, {
+                  id: tc.id || crypto.randomUUID(),
+                  type: 'HYBRID',
+                  input: inStr,
+                  outputs: []
+                });
+              }
+              hybridMap.get(inStr)!.outputs.push({
+                id: crypto.randomUUID(),
+                expected: outStr,
+                probability: Number(dist[k]) || 0
               });
             });
-            if (keys.length === 0) {
+          });
+
+          this.testCases = Array.from(hybridMap.values());
+          if (this.testCases.length === 0) {
+            this.testCases = [{
+              id: crypto.randomUUID(),
+              type: 'HYBRID',
+              input: Array(this.getInputQubitsCount()).fill('0').join(','),
+              outputs: [{
+                id: crypto.randomUUID(),
+                expected: Array(this.getOutputQubitsCount()).fill('0').join(','),
+                probability: 100
+              }]
+            }];
+          }
+        } else {
+          this.testSuiteType = (firstType as 'DETERMINISTIC' | 'STOCHASTIC') || 'DETERMINISTIC';
+          const loadedCases: any[] = [];
+          suite.testCases.forEach((tc: any) => {
+            if (tc.type === 'DETERMINISTIC') {
               loadedCases.push({
                 id: tc.id || crypto.randomUUID(),
-                type: 'STOCHASTIC',
-                expected: Array(this.getOutputQubitsCount()).fill('0').join(','),
-                probability: 0
+                type: 'DETERMINISTIC',
+                input: Array.isArray(tc.entryValues) ? tc.entryValues.join(',') : '',
+                expected: Array.isArray(tc.expectedValues) ? tc.expectedValues.join(',') : ''
               });
+            } else {
+              this.stochasticInitValuesStr = Array.isArray(tc.entryValues) && tc.entryValues.length > 0
+                ? tc.entryValues.join(',')
+                : Array(this.getInputQubitsCount()).fill('0').join(',');
+              const dist = tc.probabilityDistribution || {};
+              const keys = Object.keys(dist);
+              keys.forEach(k => {
+                const cleanKey = k.replace('[', '').replace(']', '');
+                loadedCases.push({
+                  id: crypto.randomUUID(),
+                  type: 'STOCHASTIC',
+                  expected: cleanKey,
+                  probability: dist[k]
+                });
+              });
+              if (keys.length === 0) {
+                loadedCases.push({
+                  id: crypto.randomUUID(),
+                  type: 'STOCHASTIC',
+                  expected: Array(this.getOutputQubitsCount()).fill('0').join(','),
+                  probability: 0
+                });
+              }
             }
-          }
-        });
-        this.testCases = loadedCases;
+          });
+          this.testCases = loadedCases;
+        }
       } else {
         this.testCases = [];
+        this.stochasticInitValuesStr = Array(this.getInputQubitsCount()).fill('0').join(',');
       }
     } else {
       this.testCases = [];
       this.errorRange = 5.0;
       this.testSuiteType = 'DETERMINISTIC';
+      this.stochasticInitValuesStr = Array(this.getInputQubitsCount()).fill('0').join(',');
     }
 
     this.clearResults();
@@ -215,21 +293,43 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
         det.expectedValues = this.getBitsArray(tc.expected, outputIdxs.length);
         return det;
       });
-    } else {
+    } else if (this.testSuiteType === 'STOCHASTIC') {
       const stoch = new Stochastic();
       stoch.id = (this.project.testSuites.length > this.suiteIndex && this.project.testSuites[this.suiteIndex].testCases?.length > 0)
         ? this.project.testSuites[this.suiteIndex].testCases[0].id : crypto.randomUUID();
       stoch.entryIndexes = entryIdxs;
       stoch.outputIndexes = outputIdxs;
+      stoch.entryValues = this.getBitsArray(this.stochasticInitValuesStr, entryIdxs.length);
       const distObj: { [key: string]: number } = {};
       this.testCases.forEach(tc => {
-        if (tc.expected) {
+        if (tc.expected !== undefined && tc.expected !== null) {
           const cleanExpected = this.getBitsArray(tc.expected, outputIdxs.length).join(',');
           distObj[`[${cleanExpected}]`] = tc.probability || 0;
         }
       });
       stoch.probabilityDistribution = distObj as any;
       suite.testCases = [stoch];
+    } else if (this.testSuiteType === 'HYBRID') {
+      // Persist each Hybrid input case as a Stochastic TestCase whose probabilityDistribution keys
+      // encode "[inBits]->[outBits]" so reper/MySQL on the UCLM server stores it natively without schema errors.
+      suite.testCases = this.testCases.map(tc => {
+        const stoch = new Stochastic();
+        stoch.id = tc.id || crypto.randomUUID();
+        stoch.entryIndexes = entryIdxs;
+        stoch.outputIndexes = outputIdxs;
+        const inBits = this.getBitsArray(tc.input, entryIdxs.length);
+        stoch.entryValues = inBits;
+        const cleanInput = inBits.join(',');
+        const distObj: { [key: string]: number } = {};
+        (tc.outputs || []).forEach((outItem: any) => {
+          if (outItem.expected !== undefined && outItem.expected !== null) {
+            const cleanExpected = this.getBitsArray(outItem.expected, outputIdxs.length).join(',');
+            distObj[`[${cleanInput}]->[${cleanExpected}]`] = Number(outItem.probability) || 0;
+          }
+        });
+        stoch.probabilityDistribution = distObj as any;
+        return stoch;
+      });
     }
 
     while (this.project.testSuites.length <= this.suiteIndex) {
@@ -238,18 +338,98 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
     this.project.testSuites[this.suiteIndex] = suite;
   }
 
+  private getNextUnusedBitString(bitCount: number, existingSet: Set<string>): string {
+    const safeCount = Math.max(1, bitCount);
+    const totalCombinations = Math.pow(2, Math.min(safeCount, 10));
+    for (let mask = 0; mask < totalCombinations; mask++) {
+      const candidateBits: number[] = [];
+      for (let b = safeCount - 1; b >= 0; b--) {
+        candidateBits.push((mask >> b) & 1);
+      }
+      const candidateStr = candidateBits.join(',');
+      if (!existingSet.has(candidateStr)) {
+        return candidateStr;
+      }
+    }
+    return Array(safeCount).fill('0').join(',');
+  }
+
   addTestCase() {
     if (this.testSuiteType === 'DETERMINISTIC') {
+      const inCount = this.getInputQubitsCount();
+      const existingInputs = new Set(
+        this.testCases.map(tc => this.getBitsArray(tc.input, inCount).join(','))
+      );
       this.testCases.push({
         id: crypto.randomUUID(),
         type: 'DETERMINISTIC',
-        input: Array(this.getInputQubitsCount()).fill('0').join(','),
+        input: this.getNextUnusedBitString(inCount, existingInputs),
         expected: Array(this.getOutputQubitsCount()).fill('0').join(',')
       });
-    } else {
+    } else if (this.testSuiteType === 'STOCHASTIC') {
+      const outCount = this.getOutputQubitsCount();
+      const existingExpected = new Set(
+        this.testCases.map(tc => this.getBitsArray(tc.expected, outCount).join(','))
+      );
+      const nextExpected = this.getNextUnusedBitString(outCount, existingExpected);
+
       this.testCases.push({
         id: crypto.randomUUID(),
         type: 'STOCHASTIC',
+        expected: nextExpected,
+        probability: 0
+      });
+    } else if (this.testSuiteType === 'HYBRID') {
+      const inCount = this.getInputQubitsCount();
+      const outCount = this.getOutputQubitsCount();
+      const existingInputs = new Set(
+        this.testCases.map(tc => this.getBitsArray(tc.input, inCount).join(','))
+      );
+      const nextInput = this.getNextUnusedBitString(inCount, existingInputs);
+
+      this.testCases.push({
+        id: crypto.randomUUID(),
+        type: 'HYBRID',
+        input: nextInput,
+        outputs: [{
+          id: crypto.randomUUID(),
+          expected: Array(outCount).fill('0').join(','),
+          probability: 100
+        }]
+      });
+    }
+    this.syncTestSuiteData();
+    this.manager.markProjectAsModified();
+  }
+
+  addHybridOutput(tc: any) {
+    if (!tc) return;
+    if (!Array.isArray(tc.outputs)) {
+      tc.outputs = [];
+    }
+    const outCount = this.getOutputQubitsCount();
+    const existingOutputs = new Set<string>(
+      tc.outputs.map((o: any) => this.getBitsArray(o.expected, outCount).join(','))
+    );
+    const nextExpected = this.getNextUnusedBitString(outCount, existingOutputs);
+    const currentSum = this.getHybridInputProbability(tc);
+    const remainingProb = Math.max(0, Math.round((100 - currentSum) * 100) / 100);
+
+    tc.outputs.push({
+      id: crypto.randomUUID(),
+      expected: nextExpected,
+      probability: remainingProb
+    });
+    this.syncTestSuiteData();
+    this.manager.markProjectAsModified();
+  }
+
+  removeHybridOutput(tc: any, outIndex: number) {
+    if (!tc || !Array.isArray(tc.outputs)) return;
+    tc.outputs.splice(outIndex, 1);
+    if (tc.outputs.length === 0) {
+      tc.outputs.push({
+        id: crypto.randomUUID(),
         expected: Array(this.getOutputQubitsCount()).fill('0').join(','),
         probability: 0
       });
@@ -258,22 +438,42 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
     this.manager.markProjectAsModified();
   }
 
+  toggleHybridOutputBit(outItem: any, bitIndex: number) {
+    const count = this.getOutputQubitsCount();
+    const bits = this.getBitsArray(outItem.expected, count);
+    if (bitIndex >= 0 && bitIndex < bits.length) {
+      bits[bitIndex] = bits[bitIndex] === 1 ? 0 : 1;
+      outItem.expected = bits.join(',');
+      this.syncTestSuiteData();
+      this.manager.markProjectAsModified();
+    }
+  }
+
   removeTestCase(index: number) {
     this.testCases.splice(index, 1);
     this.syncTestSuiteData();
     this.manager.markProjectAsModified();
   }
 
-  changeTestSuiteType(type: 'DETERMINISTIC' | 'STOCHASTIC') {
-    if (this.testCases.length > 1 || this.testRunSuccess) {
-      return;
-    }
+  changeTestSuiteType(type: 'DETERMINISTIC' | 'STOCHASTIC' | 'HYBRID') {
     this.testSuiteType = type;
+    this.clearResults();
     this.testCases = [];
+    if (this.project?.testSuites?.[this.suiteIndex]) {
+      this.project.testSuites[this.suiteIndex].testCases = [];
+    }
+    if (type === 'STOCHASTIC' && !this.stochasticInitValuesStr) {
+      this.stochasticInitValuesStr = Array(this.getInputQubitsCount()).fill('0').join(',');
+    }
     this.addTestCase();
   }
 
   onShotsChange() {
+    if (!this.shots || this.shots < 1 || isNaN(this.shots)) {
+      this.shots = 1024;
+    } else {
+      this.shots = Math.floor(this.shots);
+    }
     if (this.project) {
       this.project.qProgram.shots = this.shots;
       this.manager.markProjectAsModified();
@@ -281,6 +481,11 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
   }
 
   onErrorRangeChange() {
+    if (this.errorRange === null || this.errorRange === undefined || isNaN(this.errorRange) || this.errorRange < 0) {
+      this.errorRange = 0;
+    } else if (this.errorRange > 100) {
+      this.errorRange = 100;
+    }
     this.syncTestSuiteData();
     this.manager.markProjectAsModified();
   }
@@ -293,6 +498,7 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
   clearResults() {
     this.deterministicVerdicts = [];
     this.stochasticResults = [];
+    this.hybridResults = [];
     this.testRunSuccess = false;
   }
 
@@ -307,7 +513,7 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
       return throwError(() => new Error('Invalid Quirk JSON: ' + e.message));
     }
 
-    if (this.circuitCode) {
+    if (this.circuitCode && this.circuitCode.includes('def create_cut_circuit')) {
       return new Observable(observer => {
         observer.next({ code: this.circuitCode });
         observer.complete();
@@ -337,7 +543,8 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
     const qCode = new QCode();
     qCode.platform = 'QuTe';
     qCode.code = code;
-    this.project.qProgram.qCodes = [qCode];
+    const otherCodes = (this.project.qProgram.qCodes || []).filter(qc => qc && qc.platform !== 'QuTe');
+    this.project.qProgram.qCodes = [...otherCodes, qCode];
     this.project.qProgram.shots = this.shots;
 
     this.syncTestSuiteData();
@@ -346,6 +553,25 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
   runTests() {
     if (this.testCases.length === 0) {
       this.manager.showNotification('The test suite is empty.', 'error', 3000);
+      return;
+    }
+
+    const inputsPreview = this.inputQubitsStr.split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
+    const outputsPreview = this.outputQubitsStr.split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
+    if (outputsPreview.length === 0) {
+      this.manager.showNotification('Please select at least one Output Qubit in the Quantum Circuit Design tab.', 'error', 4000);
+      return;
+    }
+    if (inputsPreview.length === 0 && (this.testSuiteType === 'DETERMINISTIC' || this.testSuiteType === 'HYBRID')) {
+      this.manager.showNotification('Please select at least one Input Qubit in the Quantum Circuit Design tab.', 'error', 4000);
+      return;
+    }
+    if (this.testSuiteType === 'STOCHASTIC' && this.getStochasticTotalProbability() > 100) {
+      this.manager.showNotification('Total expected probability cannot exceed 100%.', 'error', 4000);
+      return;
+    }
+    if (this.testSuiteType === 'HYBRID' && !this.isHybridAllInputsValid()) {
+      this.manager.showNotification('Expected output probability sum for each individual input cannot exceed 100%.', 'error', 4000);
       return;
     }
 
@@ -368,22 +594,38 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
             return `[${JSON.stringify(inpArr)}, ${JSON.stringify(outArr)}]`;
           });
           testSuitePayload = `[${arrayRepr.join(', ')}]`;
-        } else {
+        } else if (this.testSuiteType === 'STOCHASTIC') {
           const arrayRepr = this.testCases.map(tc => {
             const outArr = this.getBitsArray(tc.expected, outputs.length);
             const probVal = (tc.probability || 0) / 100.0;
             return `[${JSON.stringify(outArr)}, ${probVal}]`;
           });
           testSuitePayload = `[${arrayRepr.join(', ')}]`;
+        } else if (this.testSuiteType === 'HYBRID') {
+          const hybridRepr = this.testCases.map(tc => {
+            const inpArr = this.getBitsArray(tc.input, inputs.length);
+            const outs = (tc.outputs || []).map((o: any) => {
+              const outArr = this.getBitsArray(o.expected, outputs.length);
+              const probVal = (Number(o.probability) || 0) / 100.0;
+              return [outArr, probVal];
+            });
+            return { input: inpArr, outputs: outs };
+          });
+          testSuitePayload = JSON.stringify(hybridRepr);
         }
+
+        const safeShots = (this.shots && this.shots > 0) ? Math.floor(this.shots) : 1024;
+        const stochInitValues = this.testSuiteType === 'STOCHASTIC'
+          ? this.getBitsArray(this.stochasticInitValuesStr, inputs.length).map(String)
+          : null;
 
         const request = {
           circuitCode: res.code,
           inputs,
           outputs,
           testSuite: testSuitePayload,
-          shots: this.shots,
-          initValues: null
+          shots: safeShots,
+          initValues: stochInitValues
         };
 
         if (this.testSuiteType === 'DETERMINISTIC') {
@@ -401,7 +643,7 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
               this.isRunningTests = false;
             }
           });
-        } else {
+        } else if (this.testSuiteType === 'STOCHASTIC') {
           const stochRequest = { ...request, errorRange: this.errorRange };
           this.quteExecution.runStochastic(stochRequest).subscribe({
             next: (runRes) => {
@@ -414,6 +656,29 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
             error: (err) => {
               console.error(err);
               this.manager.showNotification('Error executing tests: ' + (err.error ? err.error.error : err.message), 'error', 5000);
+              this.isRunningTests = false;
+            }
+          });
+        } else if (this.testSuiteType === 'HYBRID') {
+          const hybridRequest = {
+            circuitCode: res.code,
+            inputs,
+            outputs,
+            testSuite: testSuitePayload,
+            shots: safeShots,
+            errorRange: this.errorRange
+          };
+          this.quteExecution.runHybrid(hybridRequest).subscribe({
+            next: (runRes) => {
+              this.hybridResults = runRes.results || [];
+              this.testRunSuccess = true;
+              this.isRunningTests = false;
+              this.activeSection = 'results';
+              this.manager.showNotification('Hybrid tests completed.', 'success', 3000);
+            },
+            error: (err) => {
+              console.error(err);
+              this.manager.showNotification('Error executing hybrid tests: ' + (err.error ? err.error.error : err.message), 'error', 5000);
               this.isRunningTests = false;
             }
           });
@@ -452,8 +717,50 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
     return arr;
   }
 
+  getInputStatesArray(valStr: string, count: number): string[] {
+    if (count <= 0) return [];
+    const parts = (valStr || '').split(',').map(s => s.trim().toLowerCase()).filter(s => s !== '');
+    const arr: string[] = [];
+    for (let i = 0; i < count; i++) {
+      if (i < parts.length && this.SUPPORTED_INPUT_STATES.includes(parts[i])) {
+        arr.push(parts[i]);
+      } else {
+        arr.push('0');
+      }
+    }
+    return arr;
+  }
+
+  cycleInputState(tc: any, index: number) {
+    const count = this.getInputQubitsCount();
+    const states = this.getInputStatesArray(tc.input, count);
+    if (index >= 0 && index < states.length) {
+      const currentIdx = this.SUPPORTED_INPUT_STATES.indexOf(states[index]);
+      states[index] = this.SUPPORTED_INPUT_STATES[(currentIdx + 1) % this.SUPPORTED_INPUT_STATES.length];
+      tc.input = states.join(',');
+      this.syncTestSuiteData();
+      this.manager.markProjectAsModified();
+    }
+  }
+
+  cycleStochasticInitState(index: number) {
+    const count = this.getInputQubitsCount();
+    const states = this.getInputStatesArray(this.stochasticInitValuesStr, count);
+    if (index >= 0 && index < states.length) {
+      const currentIdx = this.SUPPORTED_INPUT_STATES.indexOf(states[index]);
+      states[index] = this.SUPPORTED_INPUT_STATES[(currentIdx + 1) % this.SUPPORTED_INPUT_STATES.length];
+      this.stochasticInitValuesStr = states.join(',');
+      this.syncTestSuiteData();
+      this.manager.markProjectAsModified();
+    }
+  }
+
   toggleBit(tc: any, type: 'input' | 'expected', index: number) {
-    const count = type === 'input' ? this.getInputQubitsCount() : this.getOutputQubitsCount();
+    if (type === 'input') {
+      this.cycleInputState(tc, index);
+      return;
+    }
+    const count = this.getOutputQubitsCount();
     const bits = this.getBitsArray(tc[type], count);
     if (index >= 0 && index < bits.length) {
       bits[index] = bits[index] === 1 ? 0 : 1;
@@ -469,6 +776,64 @@ export class TestSuiteComponent implements OnInit, OnDestroy {
       if (tc.type === 'STOCHASTIC') total += tc.probability || 0;
     });
     return Math.round(total * 100) / 100;
+  }
+
+  getHybridInputProbability(tc: any): number {
+    if (!tc || !Array.isArray(tc.outputs)) return 0;
+    let sum = 0;
+    tc.outputs.forEach((o: any) => {
+      sum += Number(o.probability) || 0;
+    });
+    return Math.round(sum * 100) / 100;
+  }
+
+  getHybridTotalProbability(): number {
+    let total = 0;
+    this.testCases.forEach(tc => {
+      if (tc.type === 'HYBRID') {
+        total += this.getHybridInputProbability(tc);
+      }
+    });
+    return Math.round(total * 100) / 100;
+  }
+
+  getHybridMaxProbability(): number {
+    return this.testCases.length * 100;
+  }
+
+  isHybridAllInputsValid(): boolean {
+    if (this.testCases.length === 0) return false;
+    return this.testCases.every(tc => this.getHybridInputProbability(tc) <= 100);
+  }
+
+  getHybridPassCount(): number {
+    return this.hybridResults.filter(r => r.verdict).length;
+  }
+
+  getHybridPassRate(): number {
+    if (this.hybridResults.length === 0) return 0;
+    return Math.round((this.getHybridPassCount() / this.hybridResults.length) * 100);
+  }
+
+  hasQuCoAutoGenerator(): boolean {
+    return this.manager.hasSupportedQuCoGenerator(this.project);
+  }
+
+  getQuCoGeneratorType(): string {
+    return this.manager.getQuCoGeneratorType(this.project) || '';
+  }
+
+  autoFillFromQuCo() {
+    if (!this.project) return;
+    const idx = this.manager.generateTestSuiteFromQuCo(this.project, this.suiteIndex);
+    if (idx >= 0) {
+      this.loadFromProject();
+      this.manager.showNotification(
+        `Test cases automatically generated from QuCo (${this.getQuCoGeneratorType()}) generator.`,
+        'success',
+        3500
+      );
+    }
   }
 
   getDeterministicPassCount(): number {

@@ -597,12 +597,12 @@
 }
 
 tr.row-unspecified {
-  color: var(--text-muted);
-  opacity: 0.7;
+  color: var(--text-secondary);
+  opacity: 0.92;
 }
 
 tr.row-unspecified .code-font {
-  color: var(--text-muted);
+  color: var(--text-primary);
 }
 
 /* Deterministic visual summary and cards */

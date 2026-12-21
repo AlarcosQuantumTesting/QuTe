@@ -20,21 +20,19 @@ public class TestExecutionController {
 
     @PostMapping("/run-deterministic")
     public ResponseEntity<?> runDeterministic(@RequestBody TestExecutionRequest request) {
-        try {
-            Map<String, Object> result = executionService.runDeterministic(request);
-            return ResponseEntity.ok(result);
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
-        }
+        Map<String, Object> result = executionService.runDeterministic(request);
+        return ResponseEntity.ok(result);
     }
 
     @PostMapping("/run-stochastic")
     public ResponseEntity<?> runStochastic(@RequestBody TestExecutionRequest request) {
-        try {
-            Map<String, Object> result = executionService.runStochastic(request);
-            return ResponseEntity.ok(result);
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
-        }
+        Map<String, Object> result = executionService.runStochastic(request);
+        return ResponseEntity.ok(result);
+    }
+
+    @PostMapping("/run-hybrid")
+    public ResponseEntity<?> runHybrid(@RequestBody TestExecutionRequest request) {
+        Map<String, Object> result = executionService.runHybrid(request);
+        return ResponseEntity.ok(result);
     }
 }

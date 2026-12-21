@@ -32,6 +32,17 @@ export class QuteExecutionService {
     return this.client.post<any>(`${environment.api.execution}/api/tests/run-stochastic`, request);
   }
 
+  runHybrid(request: {
+    circuitCode: string;
+    inputs: number[];
+    outputs: number[];
+    testSuite: string;
+    shots: number;
+    errorRange: number | null;
+  }) {
+    return this.client.post<any>(`${environment.api.execution}/api/tests/run-hybrid`, request);
+  }
+
   validateCircuit(code: string) {
     return this.client.post<any>(`${environment.api.execution}/api/circuit/validate`, { code });
   }

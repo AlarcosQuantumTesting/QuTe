@@ -19,23 +19,15 @@ public class CircuitController {
 
     @PostMapping("/validate")
     public ResponseEntity<?> validate(@RequestBody Map<String, String> request) {
-        try {
-            String code = request.get("code");
-            Map<String, Object> result = circuitService.validate(code);
-            return ResponseEntity.ok(result);
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
-        }
+        String code = request.get("code");
+        Map<String, Object> result = circuitService.validate(code);
+        return ResponseEntity.ok(result);
     }
 
     @PostMapping("/draw")
     public ResponseEntity<?> draw(@RequestBody Map<String, String> request) {
-        try {
-            String code = request.get("code");
-            Map<String, Object> result = circuitService.draw(code);
-            return ResponseEntity.ok(result);
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
-        }
+        String code = request.get("code");
+        Map<String, Object> result = circuitService.draw(code);
+        return ResponseEntity.ok(result);
     }
 }

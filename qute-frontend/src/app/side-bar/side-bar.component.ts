@@ -1,6 +1,7 @@
 import { Component, OnInit, OnDestroy, HostListener } from '@angular/core';
 import { Router, NavigationEnd } from '@angular/router';
 import { Subscription } from 'rxjs';
+import { filter } from 'rxjs/operators';
 import { ManagerService } from '../services/manager.service';
 import { Project } from '../model/Project';
 import { TestSuite } from '../model/TestSuite';
@@ -21,6 +22,15 @@ export class SideBarComponent implements OnInit, OnDestroy {
   isCreatingProject = false;
   userMenuOpen = false;
 
+  // In-app QSauron UCLM Login Modal state
+  showLoginModal = false;
+  loginEmail = '';
+  loginPassword = '';
+  login2FACode = '';
+  requires2FA = false;
+  isLoggingIn = false;
+  loginError = '';
+
   /** Set of project IDs that are expanded in the tree */
   expandedProjects: Set<string> = new Set();
 
@@ -31,23 +41,30 @@ export class SideBarComponent implements OnInit, OnDestroy {
     private manager: ManagerService,
     private userService: UserService,
     private themeService: ThemeService
-  ) {
-    this.router.events.subscribe(event => {
-      if (event instanceof NavigationEnd) {
-        this.mostrarInicio = this.router.url === '/' || this.router.url === '/home';
-      }
-    });
-  }
+  ) { }
 
   ngOnInit(): void {
     this.manager.sidebarExpanded = this.menuAbierto;
+    this.mostrarInicio = this.router.url === '/' || this.router.url === '/home';
 
-    // Verify session via cookie
-    this.userService.checkSession().subscribe(isAuthenticated => {
-      if (isAuthenticated) {
-        this.loadCircuitsFromService();
-      }
-    });
+    this.subs.add(
+      this.router.events.pipe(
+        filter(event => event instanceof NavigationEnd)
+      ).subscribe(() => {
+        this.mostrarInicio = this.router.url === '/' || this.router.url === '/home';
+      })
+    );
+
+    // Verify session via cookie; if working offline/unauthenticated, load projects from local IndexedDB
+    this.subs.add(
+      this.userService.checkSession().subscribe(isAuthenticated => {
+        if (isAuthenticated) {
+          this.loadCircuitsFromService();
+        } else {
+          this.manager.loadLocalProjects();
+        }
+      })
+    );
 
     this.subs.add(
       this.userService.login$.subscribe(() => {
@@ -61,6 +78,13 @@ export class SideBarComponent implements OnInit, OnDestroy {
         if (project && project.id) {
           this.expandedProjects.add(project.id);
         }
+      })
+    );
+
+    // Listen for login modal requests (e.g. from Home button in local mode)
+    this.subs.add(
+      this.manager.loginModalRequest$.subscribe(() => {
+        this.openLoginModal();
       })
     );
   }
@@ -96,6 +120,38 @@ export class SideBarComponent implements OnInit, OnDestroy {
     this.manager.markProjectAsModified(circuit);
     const newIndex = circuit.testSuites.length - 1;
     this.selectTestSuite(circuit, newIndex);
+  }
+
+  hasQuCoAutoGenerator(circuit: Project): boolean {
+    return this.manager.hasSupportedQuCoGenerator(circuit);
+  }
+
+  async autoGenerateTestSuite(circuit: Project, event: Event): Promise<void> {
+    event.stopPropagation();
+    await this.manager.setselectedProject(circuit);
+    const target = this.manager.selectedProject || circuit;
+    const newIndex = this.manager.generateTestSuiteFromQuCo(target);
+    if (newIndex >= 0) {
+      this.manager.showNotification(
+        `Test Suite ${newIndex + 1} generated automatically from QuCo (${this.manager.getQuCoGeneratorType(target)}).`,
+        'success',
+        3500
+      );
+      this.router.navigate(['/project', target.id, 'suite', newIndex]);
+    }
+  }
+
+  removeTestSuite(circuit: Project, suiteIndex: number, event: Event): void {
+    event.stopPropagation();
+    if (!circuit.testSuites || circuit.testSuites.length <= suiteIndex) return;
+    circuit.testSuites.splice(suiteIndex, 1);
+    this.manager.markProjectAsModified(circuit);
+    if (circuit.testSuites.length > 0) {
+      const nextIdx = Math.min(suiteIndex, circuit.testSuites.length - 1);
+      this.selectTestSuite(circuit, nextIdx);
+    } else {
+      this.selectProject(circuit);
+    }
   }
 
   // ---- Navigation ----
@@ -203,7 +259,71 @@ export class SideBarComponent implements OnInit, OnDestroy {
   }
 
   navigateToQSauron(): void {
-    window.location.href = environment.loginUrl;
+    window.open(environment.loginUrl, '_blank');
+  }
+
+  openLoginModal(): void {
+    this.userMenuOpen = false;
+    this.loginError = '';
+    this.requires2FA = false;
+    this.login2FACode = '';
+    this.showLoginModal = true;
+  }
+
+  closeLoginModal(): void {
+    this.showLoginModal = false;
+    this.loginError = '';
+    this.isLoggingIn = false;
+  }
+
+  submitLogin(): void {
+    if (!this.loginEmail.trim() || !this.loginPassword) {
+      this.loginError = 'Please enter your QSauron email and password.';
+      return;
+    }
+    this.isLoggingIn = true;
+    this.loginError = '';
+
+    if (this.requires2FA) {
+      if (!this.login2FACode.trim()) {
+        this.loginError = 'Please enter your 2FA verification code.';
+        this.isLoggingIn = false;
+        return;
+      }
+      this.userService.verify2FACode(this.loginEmail.trim(), this.login2FACode.trim()).subscribe({
+        next: () => {
+          this.isLoggingIn = false;
+          this.showLoginModal = false;
+          this.menuAbierto = true;
+          this.manager.sidebarExpanded = true;
+          this.loadCircuitsFromService(true);
+        },
+        error: () => {
+          this.isLoggingIn = false;
+          this.loginError = 'Invalid 2FA verification code.';
+        }
+      });
+      return;
+    }
+
+    this.userService.login(this.loginEmail.trim(), this.loginPassword).subscribe({
+      next: (res) => {
+        this.isLoggingIn = false;
+        const text = typeof res === 'string' ? res.trim() : '';
+        if (text === '2fa' || text === '"2fa"') {
+          this.requires2FA = true;
+          return;
+        }
+        this.showLoginModal = false;
+        this.menuAbierto = true;
+        this.manager.sidebarExpanded = true;
+        this.loadCircuitsFromService(true);
+      },
+      error: () => {
+        this.isLoggingIn = false;
+        this.loginError = 'Invalid credentials. Please check your QSauron email and password.';
+      }
+    });
   }
 
   toggleUserMenu(event: Event): void {

@@ -1,9 +1,9 @@
 package edu.uclm.qute.service;
 
 import org.json.JSONArray;
-import org.json.JSONObject;
 import org.springframework.stereotype.Service;
 
+import java.util.Collections;
 import java.util.List;
 
 @Service
@@ -17,46 +17,52 @@ public class PythonScriptBuilder {
             int shots,
             List<String> initValues) {
 
+        List<Integer> safeInputs = inputs != null ? inputs : Collections.emptyList();
+        List<Integer> safeOutputs = outputs != null ? outputs : Collections.emptyList();
+        String safeSuite = (testSuiteJson != null && !testSuiteJson.isBlank()) ? testSuiteJson : "[]";
+
         StringBuilder sb = new StringBuilder();
 
         // Append user circuit code
-        sb.append(circuitCode).append("\n\n");
+        sb.append(circuitCode != null ? circuitCode : "").append("\n\n");
 
         // Append helper functions and imports
         appendCommonLobe(sb);
 
         // Define parameters
-        sb.append("inputs = ").append(inputs.toString()).append("\n");
-        sb.append("outputs = ").append(outputs.toString()).append("\n");
+        sb.append("inputs = ").append(safeInputs).append("\n");
+        sb.append("outputs = ").append(safeOutputs).append("\n");
         sb.append("shots = ").append(shots).append("\n");
 
         if (initValues != null) {
-            sb.append("init_values = ").append(new JSONArray(initValues).toString()).append("\n");
+            sb.append("init_values = ").append(new JSONArray(initValues)).append("\n");
         } else {
             sb.append("init_values = None\n");
         }
 
-        sb.append("test_suite = ").append(testSuiteJson).append("\n");
+        sb.append("test_suite = ").append(safeSuite).append("\n");
 
         // Execution logic: run each test case and collect verdicts
         sb.append("""
                 try:
                     CuT = create_cut_circuit()
-                    n_qubits = len(list(q for qr in CuT.qregs for q in qr))
+                    cut_qubits = len(list(q for qr in CuT.qregs for q in qr))
+                    max_idx = max(list(inputs) + list(outputs) + [0])
+                    n_qubits = max(cut_qubits, max_idx + 1)
 
                     # Run tests
                     verdicts = []
                     simulator = AerSimulator()
                     for inp, expected in test_suite:
                         # Normalize input
-                        norm_inp = [None if str(v).strip() == "" else v for v in inp]
+                        norm_inp = [0 if str(v).strip() == "" else int(v) for v in inp]
                         
                         # 1. Run quantum check assertion circuit to verify verdict
                         QTCC = generateQTCC_deterministic(CuT, outputs, norm_inp, expected, inputs)
                         circ = transpile(QTCC, simulator)
                         result = simulator.run(circ, shots=shots).result()
                         counts = result.get_counts()
-                        verdict = '1' in counts.keys()
+                        verdict = counts.get('1', 0) == shots
                         
                         # 2. Run standard circuit to get the actual measured output bits
                         qr_cut = QuantumRegister(n_qubits)
@@ -69,7 +75,8 @@ public class PythonScriptBuilder {
                                 spec = 0
                             _prepare_qubit(actual_circ, qr_cut, idx, spec)
                         
-                        actual_circ.append(CuT.to_instruction(), qr_cut)
+                        if cut_qubits > 0:
+                            actual_circ.append(CuT.to_instruction(), list(qr_cut)[:cut_qubits])
                         for i, out_idx in enumerate(outputs):
                             actual_circ.measure(qr_cut[out_idx], cr_out[i])
                             
@@ -111,55 +118,143 @@ public class PythonScriptBuilder {
             int shots,
             List<String> initValues) {
 
+        List<Integer> safeInputs = inputs != null ? inputs : Collections.emptyList();
+        List<Integer> safeOutputs = outputs != null ? outputs : Collections.emptyList();
+
         StringBuilder sb = new StringBuilder();
 
-        // Imports (following qumugen template pattern)
-        sb.append("from qiskit import QuantumRegister, ClassicalRegister, QuantumCircuit, transpile\n");
-        sb.append("from qiskit_aer import AerSimulator\n");
-        sb.append("from math import pi\n");
-        sb.append("import json\n\n");
+        // User circuit code (defines create_cut_circuit())
+        sb.append(circuitCode != null ? circuitCode : "").append("\n\n");
+
+        // Append common helpers (_prepare_qubit, imports)
+        appendCommonLobe(sb);
+
+        sb.append("inputs = ").append(safeInputs).append("\n");
+        sb.append("outputs = ").append(safeOutputs).append("\n");
+        sb.append("shots = ").append(shots).append("\n");
+        if (initValues != null) {
+            sb.append("init_values = ").append(new JSONArray(initValues)).append("\n");
+        } else {
+            sb.append("init_values = None\n");
+        }
+
+        sb.append("""
+                try:
+                    CuT = create_cut_circuit()
+                    cut_qubits = len(list(q for qr in CuT.qregs for q in qr))
+                    max_idx = max(list(inputs) + list(outputs) + [0])
+                    n_qubits = max(cut_qubits, max_idx + 1)
+
+                    qreg = QuantumRegister(n_qubits)
+                    creg = ClassicalRegister(len(outputs))
+                    circuit = QuantumCircuit(qreg, creg)
+
+                    # Initialization supporting binary states (0, 1)
+                    if init_values is not None:
+                        for j, idx in enumerate(inputs):
+                            spec = init_values[j] if j < len(init_values) else 0
+                            _prepare_qubit(circuit, qreg, idx, spec)
+                    circuit.barrier()
+
+                    # Append CuT as instruction
+                    if cut_qubits > 0:
+                        circuit.append(CuT.to_instruction(), list(qreg)[:cut_qubits])
+                    circuit.barrier()
+
+                    # Measures
+                    for i, out_idx in enumerate(outputs):
+                        circuit.measure(qreg[out_idx], creg[i])
+
+                    # Execution
+                    simulator = AerSimulator()
+                    compiled_circuit = transpile(circuit, simulator)
+                    result = simulator.run(compiled_circuit, shots=shots).result()
+                    histogram = result.get_counts()
+
+                    print(json.dumps({
+                        "status": "success",
+                        "counts": dict(histogram)
+                    }))
+                except Exception as e:
+                    print(json.dumps({
+                        "status": "error",
+                        "error": str(e),
+                        "traceback": traceback.format_exc()
+                    }))
+                """);
+
+        return sb.toString();
+    }
+
+    public static String buildHybridScript(
+            String circuitCode,
+            List<Integer> inputs,
+            List<Integer> outputs,
+            String inputListJson,
+            int shots) {
+
+        List<Integer> safeInputs = inputs != null ? inputs : Collections.emptyList();
+        List<Integer> safeOutputs = outputs != null ? outputs : Collections.emptyList();
+        String safeInputList = (inputListJson != null && !inputListJson.isBlank()) ? inputListJson : "[]";
+
+        StringBuilder sb = new StringBuilder();
 
         // User circuit code (defines create_cut_circuit())
-        sb.append(circuitCode).append("\n\n");
+        sb.append(circuitCode != null ? circuitCode : "").append("\n\n");
 
-        // Create the Circuit under Test
-        sb.append("CuT = create_cut_circuit()\n");
-        sb.append("n_qubits = len(list(q for qr in CuT.qregs for q in qr))\n\n");
+        // Append common helpers (_prepare_qubit, imports)
+        appendCommonLobe(sb);
 
-        // Declaration (like qumugen #DECLARATION#)
-        sb.append("qreg = QuantumRegister(n_qubits)\n");
-        sb.append("creg = ClassicalRegister(").append(outputs.size()).append(")\n");
-        sb.append("circuit = QuantumCircuit(qreg, creg)\n\n");
+        sb.append("inputs = ").append(safeInputs).append("\n");
+        sb.append("outputs = ").append(safeOutputs).append("\n");
+        sb.append("shots = ").append(shots).append("\n");
+        sb.append("input_cases = ").append(safeInputList).append("\n");
 
-        // Initialization (like qumugen #INITIALIZATION#)
-        sb.append("#Initialization\n");
-        if (initValues != null) {
-            for (int j = 0; j < inputs.size() && j < initValues.size(); j++) {
-                String val = initValues.get(j);
-                if (val != null && val.trim().equals("1")) {
-                    sb.append("circuit.x(").append(inputs.get(j)).append(")\n");
-                }
-            }
-        }
-        sb.append("circuit.barrier()\n\n");
+        sb.append("""
+                try:
+                    CuT = create_cut_circuit()
+                    cut_qubits = len(list(q for qr in CuT.qregs for q in qr))
+                    max_idx = max(list(inputs) + list(outputs) + [0])
+                    n_qubits = max(cut_qubits, max_idx + 1)
 
-        // Append CuT as instruction (like qumugen #CALCULUS#)
-        sb.append("circuit.append(CuT.to_instruction(), qreg)\n");
-        sb.append("circuit.barrier()\n\n");
+                    simulator = AerSimulator()
+                    runs = []
+                    for inp in input_cases:
+                        qreg = QuantumRegister(n_qubits)
+                        creg = ClassicalRegister(len(outputs))
+                        circuit = QuantumCircuit(qreg, creg)
 
-        // Measures (like qumugen #MEASURES#)
-        sb.append("#Measures\n");
-        for (int i = 0; i < outputs.size(); i++) {
-            sb.append("circuit.measure(").append(outputs.get(i)).append(", ").append(i).append(")\n");
-        }
-        sb.append("\n");
+                        for j, idx in enumerate(inputs):
+                            spec = inp[j] if j < len(inp) else 0
+                            _prepare_qubit(circuit, qreg, idx, spec)
+                        circuit.barrier()
 
-        // Execution (like qumugen template)
-        sb.append("simulator = AerSimulator()\n");
-        sb.append("compiled_circuit = transpile(circuit, simulator)\n");
-        sb.append("result = simulator.run(compiled_circuit, shots=").append(shots).append(").result()\n");
-        sb.append("histogram = result.get_counts()\n");
-        sb.append("print(histogram)\n");
+                        if cut_qubits > 0:
+                            circuit.append(CuT.to_instruction(), list(qreg)[:cut_qubits])
+                        circuit.barrier()
+
+                        for i, out_idx in enumerate(outputs):
+                            circuit.measure(qreg[out_idx], creg[i])
+
+                        compiled_circuit = transpile(circuit, simulator)
+                        result = simulator.run(compiled_circuit, shots=shots).result()
+                        histogram = result.get_counts()
+                        runs.append({
+                            "input": inp,
+                            "counts": dict(histogram)
+                        })
+
+                    print(json.dumps({
+                        "status": "success",
+                        "runs": runs
+                    }))
+                except Exception as e:
+                    print(json.dumps({
+                        "status": "error",
+                        "error": str(e),
+                        "traceback": traceback.format_exc()
+                    }))
+                """);
 
         return sb.toString();
     }
@@ -172,35 +267,23 @@ public class PythonScriptBuilder {
                 from qiskit import QuantumCircuit, transpile, QuantumRegister, ClassicalRegister
                 from qiskit_aer import AerSimulator
 
+                if 'create_cut_circuit' not in globals():
+                    def create_cut_circuit():
+                        for _name, _val in reversed(list(globals().items())):
+                            if isinstance(_val, QuantumCircuit):
+                                return _val
+                        raise NameError("name 'create_cut_circuit' is not defined")
+
                 def _prepare_qubit(circ: QuantumCircuit, qreg: QuantumRegister, idx: int, spec):
                     if spec is None:
                         return
-                    if isinstance(spec, str):
-                        s = spec.strip().lower()
-                        if s in ("0", ""):
-                            return
-                        if s in ("1",):
-                            circ.x(qreg[idx]); return
-                        if s == "h":
-                            circ.h(qreg[idx]); return
-                        if s == "y":
-                            circ.y(qreg[idx]); return
-                        if s == "z":
-                            circ.z(qreg[idx]); return
-                        if s == "s":
-                            circ.s(qreg[idx]); return
-                        if s == "t":
-                            circ.t(qreg[idx]); return
-                        raise ValueError(f"State not supported: {spec} (use 0,1,h,y,z,s,t)")
-                    try:
-                        v = int(spec)
-                        if v == 0:
-                            return
-                        if v == 1:
-                            circ.x(qreg[idx]); return
-                    except:
-                        pass
-                    raise ValueError(f"State not supported: {spec} (use 0,1,h,y,z,s,t)")
+                    s = str(spec).strip()
+                    if s in ("0", ""):
+                        return
+                    if s == "1":
+                        circ.x(qreg[idx])
+                        return
+                    raise ValueError(f"State not supported: {spec} (use 0 or 1)")
 
                 def generateQTCC_deterministic(CuT, CuT_output_indexes, input_values, result, input_indexes):
                     QTCC = QuantumCircuit()
@@ -208,7 +291,10 @@ public class PythonScriptBuilder {
                     for register in CuT.qregs:
                         for qubit in register:
                             CuT_registers.append(qubit)
-                    CuT_qr = QuantumRegister(len(CuT_registers), 'QTCC_input')
+                    cut_qubits = len(CuT_registers)
+                    max_idx = max(list(input_indexes) + list(CuT_output_indexes) + [0])
+                    n_qubits = max(cut_qubits, max_idx + 1)
+                    CuT_qr = QuantumRegister(n_qubits, 'QTCC_input')
                     expectedValue_qr = QuantumRegister(len(CuT_output_indexes), 'expected')
                     valueCheck_qr = QuantumRegister(len(CuT_output_indexes), 'check')
                     verdict_qr = QuantumRegister(1, 'q_verdict')
@@ -228,7 +314,8 @@ public class PythonScriptBuilder {
                             except:
                                 pass
                     QTCC.barrier(CuT_qr, expectedValue_qr, valueCheck_qr, verdict_qr)
-                    QTCC.append(CuT.to_instruction(), CuT_qr)
+                    if cut_qubits > 0:
+                        QTCC.append(CuT.to_instruction(), list(CuT_qr)[:cut_qubits])
                     QTCC.barrier(CuT_qr, expectedValue_qr, valueCheck_qr, verdict_qr)
                     n_qubit = 0
                     for index in CuT_output_indexes:

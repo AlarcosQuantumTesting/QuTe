@@ -25,12 +25,13 @@ public class TestExecutionService {
     private String remoteRunnerUrl;
 
     public Map<String, Object> runDeterministic(TestExecutionRequest request) {
+        int safeShots = request.getShots() > 0 ? request.getShots() : 1024;
         String script = PythonScriptBuilder.buildDeterministicScript(
                 request.getCircuitCode(),
                 request.getInputs(),
                 request.getOutputs(),
                 request.getTestSuite(),
-                request.getShots(),
+                safeShots,
                 request.getInitValues()
         );
 
@@ -44,21 +45,26 @@ public class TestExecutionService {
             throw new RuntimeException("Python execution failed: " + result.getStderr());
         }
 
-        JSONObject json = new JSONObject(result.getStdout());
+        JSONObject json = parseJsonFromStdout(result.getStdout());
         if ("error".equals(json.optString("status"))) {
-            throw new RuntimeException("Python execution error: " + json.optString("error") + "\\n" + json.optString("traceback"));
+            throw new RuntimeException("Python execution error: " + json.optString("error") + "\n" + json.optString("traceback"));
         }
 
         return json.toMap();
     }
 
     public Map<String, Object> runStochastic(TestExecutionRequest request) {
-        // 1. Build flat Qiskit script (circuit + inputs + measures + execution)
+        int safeShots = request.getShots() > 0 ? request.getShots() : 1024;
+        Double safeErrorRange = (request.getErrorRange() != null && request.getErrorRange() >= 0.0)
+                ? request.getErrorRange()
+                : 0.0;
+
+        // 1. Build Qiskit script (circuit + inputs + measures + execution)
         String script = PythonScriptBuilder.buildStochasticScript(
                 request.getCircuitCode(),
                 request.getInputs(),
                 request.getOutputs(),
-                request.getShots(),
+                safeShots,
                 request.getInitValues()
         );
 
@@ -73,21 +79,131 @@ public class TestExecutionService {
             throw new RuntimeException("Python execution failed: " + result.getStderr());
         }
 
-        // 3. Parse stdout as raw counts JSON (e.g. {'01': 512, '10': 512})
-        //    The Python print() outputs a dict repr, need to handle both Python and JSON formats
-        String stdout = result.getStdout().trim();
-        // Python dicts use single quotes; replace with double quotes for JSON parsing
-        stdout = stdout.replace("'", "\"");
-        JSONObject countsJson = new JSONObject(stdout);
+        // 3. Parse standard JSON output from Python script
+        JSONObject json = parseJsonFromStdout(result.getStdout());
+        if ("error".equals(json.optString("status"))) {
+            throw new RuntimeException("Python execution error: " + json.optString("error") + "\n" + json.optString("traceback"));
+        }
+
+        JSONObject countsJson = json.has("counts") ? json.getJSONObject("counts") : json;
         Map<String, Object> counts = countsJson.toMap();
 
         // 4. Compare execution results with test cases in Java
         return compareStochasticResults(
                 counts,
                 request.getTestSuite(),
-                request.getShots(),
-                request.getErrorRange()
+                safeShots,
+                safeErrorRange
         );
+    }
+
+    public Map<String, Object> runHybrid(TestExecutionRequest request) {
+        int safeShots = request.getShots() > 0 ? request.getShots() : 1024;
+        Double safeErrorRange = (request.getErrorRange() != null && request.getErrorRange() >= 0.0)
+                ? request.getErrorRange()
+                : 0.0;
+
+        String rawSuite = (request.getTestSuite() != null && !request.getTestSuite().isBlank())
+                ? request.getTestSuite()
+                : "[]";
+        JSONArray hybridSuite = new JSONArray(rawSuite);
+        JSONArray inputsToRun = new JSONArray();
+        List<JSONArray> expectedDistributions = new ArrayList<>();
+
+        for (int i = 0; i < hybridSuite.length(); i++) {
+            Object item = hybridSuite.get(i);
+            if (item instanceof JSONObject obj) {
+                inputsToRun.put(obj.optJSONArray("input") != null ? obj.getJSONArray("input") : new JSONArray());
+                expectedDistributions.add(obj.optJSONArray("outputs") != null ? obj.getJSONArray("outputs") : new JSONArray());
+            } else if (item instanceof JSONArray arr && arr.length() >= 2) {
+                inputsToRun.put(arr.getJSONArray(0));
+                expectedDistributions.add(arr.getJSONArray(1));
+            }
+        }
+
+        String script = PythonScriptBuilder.buildHybridScript(
+                request.getCircuitCode(),
+                request.getInputs(),
+                request.getOutputs(),
+                inputsToRun.toString(),
+                safeShots
+        );
+
+        QuantumRunnerResult result = RemoteCodeRunner.execute(
+                script,
+                proxyUrl,
+                remoteRunnerUrl
+        );
+
+        if (result.getExitCode() != 0) {
+            throw new RuntimeException("Python execution failed: " + result.getStderr());
+        }
+
+        JSONObject json = parseJsonFromStdout(result.getStdout());
+        if ("error".equals(json.optString("status"))) {
+            throw new RuntimeException("Python execution error: " + json.optString("error") + "\n" + json.optString("traceback"));
+        }
+
+        JSONArray runs = json.optJSONArray("runs");
+        List<Map<String, Object>> hybridResults = new ArrayList<>();
+
+        if (runs != null) {
+            for (int i = 0; i < runs.length(); i++) {
+                JSONObject runObj = runs.getJSONObject(i);
+                JSONObject countsJson = runObj.has("counts") ? runObj.getJSONObject("counts") : new JSONObject();
+                Map<String, Object> counts = countsJson.toMap();
+
+                String expectedSuiteJson = i < expectedDistributions.size()
+                        ? expectedDistributions.get(i).toString()
+                        : "[]";
+
+                Map<String, Object> compared = compareStochasticResults(
+                        counts,
+                        expectedSuiteJson,
+                        safeShots,
+                        safeErrorRange
+                );
+
+                @SuppressWarnings("unchecked")
+                List<Map<String, Object>> percentages = (List<Map<String, Object>>) compared.get("percentages");
+                boolean inputVerdict = true;
+                if (percentages != null) {
+                    for (Map<String, Object> p : percentages) {
+                        if (!Boolean.TRUE.equals(p.get("unspecified")) && !Boolean.TRUE.equals(p.get("ok"))) {
+                            inputVerdict = false;
+                            break;
+                        }
+                    }
+                }
+
+                Map<String, Object> caseResult = new LinkedHashMap<>();
+                caseResult.put("input", runObj.getJSONArray("input").toList());
+                caseResult.put("verdict", inputVerdict);
+                caseResult.put("percentages", percentages);
+                hybridResults.add(caseResult);
+            }
+        }
+
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("status", "success");
+        response.put("results", hybridResults);
+        return response;
+    }
+
+    public static JSONObject parseJsonFromStdout(String stdout) {
+        if (stdout == null || stdout.isBlank()) {
+            throw new RuntimeException("No output received from Python runner.");
+        }
+        String trimmed = stdout.trim();
+        // Extract the last line starting with '{' in case Qiskit/Aer printed warnings before the JSON
+        String[] lines = trimmed.split("\\r?\\n");
+        for (int i = lines.length - 1; i >= 0; i--) {
+            String line = lines[i].trim();
+            if (line.startsWith("{") && line.endsWith("}")) {
+                return new JSONObject(line);
+            }
+        }
+        return new JSONObject(trimmed);
     }
 
     /**

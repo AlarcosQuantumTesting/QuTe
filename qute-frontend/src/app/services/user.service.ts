@@ -25,14 +25,28 @@ export class UserService {
   }
 
   login(email: string, pwd: string): Observable<any> {
-    return this.client.post<string>(`${environment.api.core}/users/login`, { email, pwd }, { responseType: 'text' as 'json', withCredentials: true })
+    return this.client.post<any>(`${environment.api.core}/users/login`, { email, pwd }, { responseType: 'text' as 'json', withCredentials: true })
       .pipe(
-        tap(token => {
-          // sessionStorage.setItem('token', token); // Cookie is now HttpOnly
+        tap(res => {
+          const text = typeof res === 'string' ? res.trim() : '';
+          if (text !== '2fa' && text !== '"2fa"') {
+            sessionStorage.setItem('email', email);
+            this.isAuthenticated$.next(true);
+            this.login$.next();
+            this.sessionCache$ = null;
+          }
+        })
+      );
+  }
+
+  verify2FACode(email: string, code: string): Observable<any> {
+    return this.client.post<any>(`${environment.api.core}/users/verify2FACode`, { email, code }, { withCredentials: true })
+      .pipe(
+        tap(() => {
           sessionStorage.setItem('email', email);
           this.isAuthenticated$.next(true);
           this.login$.next();
-          this.sessionCache$ = null; // Clear cache on login
+          this.sessionCache$ = null;
         })
       );
   }
@@ -49,12 +63,12 @@ export class UserService {
           this.isAuthenticated$.next(true);
           this.currentUserProfile$.next(user);
         } else {
-          this.clearSession();
+          this.clearAuthStateOnly();
         }
       }),
       map(user => !!(user && user.email)),
       catchError(() => {
-        this.clearSession();
+        this.clearAuthStateOnly();
         return of(false);
       }),
       shareReplay(1)
@@ -76,15 +90,19 @@ export class UserService {
 
   }
 
-  private clearSession(): void {
+  private clearAuthStateOnly(): void {
     sessionStorage.removeItem('email');
     this.isAuthenticated$.next(false);
     this.currentUserProfile$.next(null);
     this.sessionCache$ = null;
+  }
 
-    // Clear all cached projects from localforage
+  private clearSession(): void {
+    this.clearAuthStateOnly();
+
+    // Clear all cached projects from localforage on explicit logout
     localforage.keys().then((keys: string[]) => {
-      const keysToRemove = keys.filter(key => key && key.startsWith('qumu_project_'));
+      const keysToRemove = keys.filter(key => key && (key.startsWith('qute_project_') || key.startsWith('qumu_project_')));
       Promise.all(keysToRemove.map(key => localforage.removeItem(key)))
         .catch(e => console.warn("Error clearing localForage cache on logout", e));
     }).catch(e => console.error("Error retrieving localforage keys", e));
