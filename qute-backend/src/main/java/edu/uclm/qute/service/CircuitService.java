@@ -56,7 +56,7 @@ except Exception as e:
             return Map.of("valid", false, "error", "Python execution error: " + result.getStderr());
         }
 
-        JSONObject json = new JSONObject(result.getStdout());
+        JSONObject json = TestExecutionService.parseJsonFromStdout(result.getStdout());
         return json.toMap();
     }
 
@@ -103,9 +103,9 @@ except Exception as e:
             throw new RuntimeException("Python execution failed: " + result.getStderr());
         }
 
-        JSONObject json = new JSONObject(result.getStdout());
+        JSONObject json = TestExecutionService.parseJsonFromStdout(result.getStdout());
         if ("error".equals(json.optString("status"))) {
-            throw new RuntimeException("Python execution error: " + json.optString("error") + "\\n" + json.optString("traceback"));
+            throw new RuntimeException("Python execution error: " + json.optString("error") + "\n" + json.optString("traceback"));
         }
 
         return json.toMap();

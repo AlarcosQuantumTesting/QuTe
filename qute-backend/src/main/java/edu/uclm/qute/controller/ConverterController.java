@@ -9,7 +9,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.util.Map;
+import java.util.Collections;
 
 @RestController
 @RequestMapping("/api/converter")
@@ -20,11 +20,7 @@ public class ConverterController {
 
     @PostMapping("/convert")
     public ResponseEntity<?> convert(@RequestBody ConvertRequest request) {
-        try {
-            String code = converterService.convert(request.getQuirkJson(), request.getLanguage());
-            return ResponseEntity.ok(Map.of("code", code));
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
-        }
+        String code = converterService.convert(request.getQuirkJson(), request.getLanguage());
+        return ResponseEntity.ok(Collections.singletonMap("code", code != null ? code : ""));
     }
 }

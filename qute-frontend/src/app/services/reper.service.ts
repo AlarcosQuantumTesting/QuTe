@@ -9,7 +9,6 @@ import { environment } from '../../environments/environment';
   providedIn: 'root'
 })
 export class ReperService {
-  private right: string = "?db=quantum_mutation&collection="
 
   constructor(private client: HttpClient) { }
 
@@ -21,6 +20,10 @@ export class ReperService {
     return this.client.post<any>(`${environment.api.core}/projects/getAllByUserSummary`, { email }, { withCredentials: true })
   }
 
+  getQuCoProjectsTypes(email: string) {
+    return this.client.post<any[]>(`${environment.api.core}/qucoreper/getProjectsName`, { email }, { withCredentials: true })
+  }
+
   getProject(email: string, projectId: string) {
     return this.client.post<any>(`${environment.api.core}/projects/getProject`, { email, projectId }, { withCredentials: true })
   }
@@ -29,21 +32,65 @@ export class ReperService {
     // Crear una copia del circuito para no modificar el original
     const circuitToSend: any = { ...circuit };
 
-    // En QuTe sí modificamos y guardamos las testSuites.
-    // Pero quitamos generator para evitar problemas de proxy de Hibernate si no se usa.
+    // En QuTe modificamos y guardamos las testSuites.
+    // Quitamos generator para evitar problemas de proxy de Hibernate (reper conserva el existente si viene null).
     if (circuitToSend.qProgram) {
-      circuitToSend.qProgram = { ...circuitToSend.qProgram };
-      delete (circuitToSend.qProgram as any).generator;
+      const calculatedQubits = typeof circuit.qProgram.getQubits === 'function'
+        ? circuit.qProgram.getQubits()
+        : (circuitToSend.qProgram.qubits || 0);
+      circuitToSend.qProgram = {
+        ...circuitToSend.qProgram,
+        qubits: calculatedQubits,
+        qcodes: circuitToSend.qProgram.qCodes || circuitToSend.qProgram.qcodes || []
+      };
+      if (circuitToSend.qProgram.qCircuit) {
+        circuitToSend.qProgram.qCircuit = {
+          ...circuitToSend.qProgram.qCircuit,
+          qbits: calculatedQubits
+        };
+      }
+      if (!circuitToSend.qProgram.generator || !circuitToSend.qProgram.generator.id || !circuitToSend.qProgram.generator.type) {
+        delete (circuitToSend.qProgram as any).generator;
+      }
     }
 
-    // Enviar todos los ciclos para que el backend no los borre.
-    if (circuit.mutantCycles) {
-      circuitToSend.mutantCycles = circuit.mutantCycles.map(mc => {
-        const mcToSend = { ...mc };
-        (mcToSend as any).mutants = null;
-        return mcToSend as any;
+    // Limpiar propiedades exclusivas del frontend (como entryValues en Stochastic)
+    // y regenerar UUIDs de TestSuite/TestCase para evitar colisiones de identidad (NonUniqueObjectException)
+    // en el contexto de persistencia de Hibernate cuando ProjectService en reper reemplaza la colección.
+    if (Array.isArray(circuitToSend.testSuites)) {
+      circuitToSend.testSuites = circuitToSend.testSuites.map((ts: any) => {
+        const newSuiteId = crypto.randomUUID();
+        ts.id = newSuiteId;
+        return {
+          ...ts,
+          id: newSuiteId,
+          error_range: Math.round(Number(ts.error_range) || 0),
+          testCases: Array.isArray(ts.testCases)
+            ? ts.testCases.map((tc: any) => {
+                const newCaseId = crypto.randomUUID();
+                tc.id = newCaseId;
+                const tcCopy = { ...tc, id: newCaseId };
+                if (tcCopy.type === 'STOCHASTIC') {
+                  delete tcCopy.entryValues;
+                  delete tcCopy.probDistributionStr;
+                  if (tcCopy.probabilityDistribution && typeof tcCopy.probabilityDistribution === 'object') {
+                    const roundedDist: { [key: string]: number } = {};
+                    Object.keys(tcCopy.probabilityDistribution).forEach(k => {
+                      roundedDist[k] = Math.round(Number(tcCopy.probabilityDistribution[k]) || 0);
+                    });
+                    tcCopy.probabilityDistribution = roundedDist;
+                  }
+                }
+                return tcCopy;
+              })
+            : []
+        };
       });
     }
+
+    // Enviar mutantCycles como null para que ProjectService en QSauron ignore este campo
+    // y no elimine posibles mutantes generados en QuMu para este proyecto.
+    circuitToSend.mutantCycles = null;
 
     return this.client.put<any>(`${environment.api.core}/projects/save`, {
       circuit: circuitToSend, user: {
@@ -52,20 +99,8 @@ export class ReperService {
     }, { withCredentials: true })
   }
 
-  saveMutantsBatch(projectId: string, cycleId: number, mutants: any[]) {
-    return this.client.post<any>(`${environment.api.core}/qumureper/saveMutantsBatch`, { projectId, cycleId, mutants, email: sessionStorage.getItem('email')! }, { withCredentials: true })
-  }
-
-  saveExecutionsBatch(projectId: string, cycleId: number, mutants: any[]) {
-    return this.client.post<any>(`${environment.api.core}/qumureper/saveExecutionsBatch`, { projectId, cycleId, mutants, email: sessionStorage.getItem('email')! }, { withCredentials: true })
-  }
-
   delete(projectId: string) {
     return this.client.post<any>(`${environment.api.core}/projects/delete`, { projectId, userId: sessionStorage.getItem('email')! }, { withCredentials: true })
-  }
-
-  deleteMutantCycle(projectId: string, cycleId: number) {
-    return this.client.post<any>(`${environment.api.core}/qumureper/deleteMutantCycle`, { projectId, cycleId }, { withCredentials: true })
   }
 
   getUser(): Observable<UserProfile | null> {

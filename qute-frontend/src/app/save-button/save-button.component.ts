@@ -59,13 +59,6 @@ export class SaveButtonComponent implements OnInit, OnDestroy {
       return;
     }
 
-    // Check if we already have converted code
-    const existingCode = project.qProgram?.qCodes?.[0]?.code;
-    if (existingCode) {
-      this.buildAndSave(project, existingCode);
-      return;
-    }
-
     this.isSaving = true;
     this.manager.showNotification('Saving project...', 'loading');
 
@@ -85,7 +78,8 @@ export class SaveButtonComponent implements OnInit, OnDestroy {
       const qCode = new QCode();
       qCode.platform = 'QuTe';
       qCode.code = code;
-      project.qProgram.qCodes = [qCode];
+      const otherCodes = (project.qProgram.qCodes || []).filter(qc => qc && qc.platform !== 'QuTe');
+      project.qProgram.qCodes = [...otherCodes, qCode];
     }
 
     this.persistProject(project, code);

@@ -1,12 +1,13 @@
 import { Component, OnInit, OnDestroy, ViewChild, ElementRef } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
-import { Subscription } from 'rxjs';
-import { AppComponent } from '../app.component';
+import { Subscription, combineLatest } from 'rxjs';
+import { environment } from '../../environments/environment';
 import { ManagerService } from '../services/manager.service';
 import { ReperService } from '../services/reper.service';
 import { UserService } from '../services/user.service';
 import { ConverterService } from '../services/converter.service';
 import { Project } from '../model/Project';
+import { Grenoble, Grover, Matrix } from '../model/Generator';
 
 @Component({
   selector: 'app-project-config',
@@ -36,6 +37,7 @@ export class ProjectConfigComponent implements OnInit, OnDestroy {
   @ViewChild('nameInput') nameInput?: ElementRef<HTMLInputElement>;
 
   private subscription = new Subscription();
+  private attemptedReloadForId: string | null = null;
 
   constructor(
     private route: ActivatedRoute,
@@ -48,24 +50,22 @@ export class ProjectConfigComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.subscription.add(
-      this.route.paramMap.subscribe(params => {
+      combineLatest([this.route.paramMap, this.manager.projects$]).subscribe(([params, projects]) => {
         const projectId = params.get('projectId');
-        if (projectId) {
-          this.subscription.add(
-            this.manager.projects$.subscribe(projects => {
-              const found = projects.find(p => p.id === projectId);
-              if (found) {
-                if (this.manager.selectedProject !== found) {
-                  this.manager.setselectedProject(found);
-                }
-              } else {
-                const email = sessionStorage.getItem('email');
-                if (email && !this.manager.loadingProjects) {
-                  this.manager.loadProjects(email, true).subscribe();
-                }
-              }
-            })
-          );
+        if (!projectId) return;
+
+        const found = projects.find(p => p.id === projectId);
+        if (found) {
+          this.attemptedReloadForId = null;
+          if (this.manager.selectedProject !== found) {
+            this.manager.setselectedProject(found);
+          }
+        } else {
+          const email = sessionStorage.getItem('email');
+          if (email && !this.manager.loadingProjects && this.attemptedReloadForId !== projectId) {
+            this.attemptedReloadForId = projectId;
+            this.subscription.add(this.manager.loadProjects(email, true).subscribe());
+          }
         }
       })
     );
@@ -110,20 +110,25 @@ export class ProjectConfigComponent implements OnInit, OnDestroy {
       const firstCode = this.project.qProgram.qCodes?.[0]?.code;
       if (firstCode && firstCode.trim().startsWith('{')) {
         try {
-          this.quirkCodeText = JSON.stringify(JSON.parse(firstCode), null, 2);
+          const parsed = JSON.parse(firstCode);
+          this.quirkCodeText = JSON.stringify(parsed, null, 2);
+          this.project.qProgram.qCircuit.quirkCode = parsed;
+          this.project.qProgram.qCircuit.textQuirkCode = this.quirkCodeText;
         } catch (e) {
           this.quirkCodeText = firstCode;
         }
       } else {
-        this.quirkCodeText = '{\n  "cols": [\n    ["H"],\n    ["•", "X"]\n  ]\n}';
+        const defaultQuirkObj = { cols: [["H"], ["•", "X"]] };
+        this.quirkCodeText = JSON.stringify(defaultQuirkObj, null, 2);
+        this.project.qProgram.qCircuit.quirkCode = defaultQuirkObj;
+        this.project.qProgram.qCircuit.textQuirkCode = this.quirkCodeText;
       }
     }
 
-    if (this.project.qProgram?.qCodes?.length > 0) {
-      this.circuitCode = this.project.qProgram.qCodes[0].code || '';
-    } else {
-      this.circuitCode = '';
-    }
+    const validQCode = this.project.qProgram?.qCodes?.find(
+      qc => qc.code && qc.code.includes('def create_cut_circuit')
+    );
+    this.circuitCode = validQCode?.code || '';
 
     const rawInputs = this.project.qProgram.inputQubits;
     this.inputQubitsStr = Array.isArray(rawInputs) ? rawInputs.join(',') : (rawInputs !== null && rawInputs !== undefined ? String(rawInputs) : '0,1');
@@ -153,7 +158,13 @@ export class ProjectConfigComponent implements OnInit, OnDestroy {
 
   visualizeCircuit() {
     if (this.quirkCodeText && this.quirkCodeText.trim() !== '') {
-      const url = AppComponent.quirkUrl + '#circuit=' + this.quirkCodeText.trim();
+      let compactJson = this.quirkCodeText.trim();
+      try {
+        compactJson = JSON.stringify(JSON.parse(compactJson));
+      } catch {
+        // Keep raw trimmed text if not valid JSON
+      }
+      const url = environment.quirkUrl + '#circuit=' + encodeURIComponent(compactJson);
       window.open(url, '_blank');
     } else {
       this.manager.showNotification('Cannot visualize circuit: no quirk code available', 'error', 3000);
@@ -225,12 +236,30 @@ export class ProjectConfigComponent implements OnInit, OnDestroy {
 
     this.qubitsIndices = Array.from({ length: this.qubitCount }, (_, i) => i);
 
+    let selectedInputs = (this.inputQubitsStr || '')
+      .split(',')
+      .map(s => parseInt(s.trim()))
+      .filter(n => !isNaN(n) && n >= 0 && n < this.qubitCount);
+    if (selectedInputs.length === 0 && this.qubitCount > 0) {
+      selectedInputs = [...this.qubitsIndices];
+    }
+    this.inputQubitsStr = selectedInputs.join(',');
+    this.project.qProgram.inputQubits = this.inputQubitsStr;
+
     this.inputQubitsSelection = {};
-    const selectedInputs = (this.inputQubitsStr || '').split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
     this.qubitsIndices.forEach(i => this.inputQubitsSelection[i] = selectedInputs.includes(i));
 
+    let selectedOutputs = (this.outputQubitsStr || '')
+      .split(',')
+      .map(s => parseInt(s.trim()))
+      .filter(n => !isNaN(n) && n >= 0 && n < this.qubitCount);
+    if (selectedOutputs.length === 0 && this.qubitCount > 0) {
+      selectedOutputs = [...this.qubitsIndices];
+    }
+    this.outputQubitsStr = selectedOutputs.join(',');
+    this.project.qProgram.outputQubits = this.outputQubitsStr;
+
     this.outputQubitsSelection = {};
-    const selectedOutputs = (this.outputQubitsStr || '').split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
     this.qubitsIndices.forEach(i => this.outputQubitsSelection[i] = selectedOutputs.includes(i));
   }
 
@@ -262,5 +291,48 @@ export class ProjectConfigComponent implements OnInit, OnDestroy {
     const allSelected = this.qubitsIndices.every(i => this.outputQubitsSelection[i]);
     this.qubitsIndices.forEach(i => this.outputQubitsSelection[i] = !allSelected);
     this.updateOutputQubits();
+  }
+
+  // --- QuCo Generator Auto-Suite Detection & Generation ---
+  hasQuCoAutoGenerator(): boolean {
+    return this.manager.hasSupportedQuCoGenerator(this.project);
+  }
+
+  getQuCoGeneratorType(): string {
+    return this.manager.getQuCoGeneratorType(this.project) || '';
+  }
+
+  getQuCoGeneratorSummary(): string {
+    const gen = this.project?.qProgram?.generator;
+    if (!gen) return '';
+    if (gen.type === 'MATRIX') {
+      const m = gen as Matrix;
+      const rows = m.interestingRows || Object.keys(m.positionValue || {}).length;
+      return `Matrix mapping (${rows} defined row${rows === 1 ? '' : 's'})`;
+    }
+    if (gen.type === 'GRENOBLE') {
+      const g = gen as Grenoble;
+      const rows = g.interestingRows || Object.keys(g.positionValue || {}).length;
+      return `Grenoble state preparation (${rows} active state${rows === 1 ? '' : 's'}, angle: ${g.physicalAngle} rad)`;
+    }
+    if (gen.type === 'GROVER') {
+      const gr = gen as Grover;
+      const count = Array.isArray(gr.truePositions) ? gr.truePositions.length : 0;
+      return `Grover oracle search (${count} marked solution${count === 1 ? '' : 's'}: [${(gr.truePositions || []).join(', ')}])`;
+    }
+    return '';
+  }
+
+  autoGenerateTestSuiteFromQuCo() {
+    if (!this.project) return;
+    const idx = this.manager.generateTestSuiteFromQuCo(this.project);
+    if (idx >= 0) {
+      this.manager.showNotification(
+        `Test Suite ${idx + 1} automatically generated from QuCo (${this.getQuCoGeneratorType()}) generator.`,
+        'success',
+        3500
+      );
+      this.router.navigate(['/project', this.project.id, 'suite', idx]);
+    }
   }
 }

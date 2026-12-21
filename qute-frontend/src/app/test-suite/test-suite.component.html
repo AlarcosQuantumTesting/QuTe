@@ -12,6 +12,13 @@
        </div>
      </div>
      <div class="suite-actions">
+       <!-- Auto-fill from QuCo (only if GRENOBLE, MATRIX, or GROVER) -->
+       <button *ngIf="hasQuCoAutoGenerator()" class="btn-quantum" (click)="autoFillFromQuCo()"
+               [disabled]="isRunningTests || isConverting"
+               title="Auto-generate test cases from QuCo generator properties">
+         <i class="fas fa-magic"></i>
+         Auto-fill from QuCo ({{ getQuCoGeneratorType() }})
+       </button>
        <!-- Run Tests -->
        <button class="btn-run" (click)="runTests()" [disabled]="isRunningTests || isConverting">
          <i class="fas" [ngClass]="isRunningTests ? 'fa-spinner fa-spin' : 'fa-play'"></i>
@@ -48,9 +55,10 @@
             <i class="fas fa-sliders-h select-icon"></i>
             <select class="glass-input" [(ngModel)]="testSuiteType"
                     (change)="changeTestSuiteType(testSuiteType)"
-                    [disabled]="testCases.length > 1 || testRunSuccess">
+                    [disabled]="isRunningTests">
               <option value="DETERMINISTIC">Deterministic</option>
               <option value="STOCHASTIC">Stochastic</option>
+              <option value="HYBRID">Hybrid (Deterministic + Stochastic)</option>
             </select>
             <i class="fas fa-chevron-down select-chevron"></i>
           </div>
@@ -63,7 +71,7 @@
           </label>
           <div class="input-with-icon">
             <i class="fas fa-bolt input-icon"></i>
-            <input type="number" class="glass-input" [(ngModel)]="shots" (change)="onShotsChange()" style="padding-left: 36px;">
+            <input type="number" class="glass-input" [(ngModel)]="shots" min="1" step="1" (change)="onShotsChange()" style="padding-left: 36px;">
           </div>
         </div>
 
@@ -74,7 +82,7 @@
           </label>
           <div class="input-with-icon">
             <i class="fas fa-percent input-icon"></i>
-            <input type="number" class="glass-input" [(ngModel)]="errorRange" step="0.5" (change)="onErrorRangeChange()"
+            <input type="number" class="glass-input" [(ngModel)]="errorRange" min="0" max="100" step="0.5" (change)="onErrorRangeChange()"
                    style="padding-left: 36px;">
           </div>
         </div>
@@ -113,11 +121,11 @@
           <tbody>
             <tr *ngFor="let tc of testCases; let i = index">
               <td style="padding:8px 4px; text-align:center; font-weight:700; font-size:16px;">{{ i + 1 }}</td>
-              <td *ngFor="let bit of getBitsArray(tc.input, getInputQubitsCount()); let idx = index"
+              <td *ngFor="let state of getInputStatesArray(tc.input, getInputQubitsCount()); let idx = index"
                   style="padding:4px; text-align:center;">
-                <button class="bit-badge input-bit" [class.bit-one]="bit === 1"
-                        [title]="'Input Qubit q' + inputQubitsIndicesList[idx]"
-                        (click)="toggleBit(tc, 'input', idx)">{{ bit }}</button>
+                <button class="bit-badge input-bit" [class.bit-one]="state !== '0'"
+                        [title]="'Input Qubit q' + inputQubitsIndicesList[idx] + ' (click to toggle: 0, 1)'"
+                        (click)="toggleBit(tc, 'input', idx)">{{ state }}</button>
               </td>
               <td *ngFor="let bit of getBitsArray(tc.expected, getOutputQubitsCount()); let idx = index"
                   style="padding:4px; text-align:center;">
@@ -137,6 +145,24 @@
 
       <!-- Stochastic Table -->
       <div *ngIf="testSuiteType === 'STOCHASTIC' && testCases.length > 0" class="table-container" style="overflow-x:auto;">
+        <!-- Stochastic Initial Input Qubit States -->
+        <div *ngIf="inputQubitsIndicesList.length > 0"
+             style="display:flex; align-items:center; gap:12px; margin-bottom:16px; padding:10px 14px; border-radius:8px; background:rgba(255,255,255,0.03); border:1px solid var(--border-glass-light);">
+          <span style="font-size:13px; font-weight:600; color:var(--text-secondary);">
+            <i class="fas fa-sign-in-alt" style="color:var(--accent-primary); margin-right:6px;"></i>
+            Initial Input States (0, 1):
+          </span>
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <div *ngFor="let state of getInputStatesArray(stochasticInitValuesStr, getInputQubitsCount()); let idx = index"
+                 style="display:inline-flex; align-items:center; gap:4px;">
+              <span style="font-size:12px; font-weight:600; color:var(--accent-primary);">q{{ inputQubitsIndicesList[idx] }}:</span>
+              <button class="bit-badge input-bit" [class.bit-one]="state !== '0'"
+                      [title]="'Click to toggle initial state for q' + inputQubitsIndicesList[idx] + ' (0, 1)'"
+                      (click)="cycleStochasticInitState(idx)">{{ state }}</button>
+            </div>
+          </div>
+        </div>
+
         <table style="width:100%; border-collapse:collapse; text-align:left;">
           <thead>
             <tr style="border-bottom: 1px solid var(--border-glass-light); color: var(--text-secondary);">
@@ -186,6 +212,100 @@
             <i class="fas fa-check-circle"></i> Ready (Complete coverage)
           </span>
           <span *ngIf="getStochasticTotalProbability() <= 100 && getStochasticTotalProbability() < 100">
+            <i class="fas fa-info-circle"></i> Ready (Partial coverage; unspecified outcomes ignored)
+          </span>
+        </div>
+      </div>
+
+      <!-- Hybrid Table (Multiple Inputs, each with Output Probability Distribution up to 100%) -->
+      <div *ngIf="testSuiteType === 'HYBRID' && testCases.length > 0" class="table-container" style="display:flex; flex-direction:column; gap:16px;">
+        <div *ngFor="let tc of testCases; let i = index" class="glass-panel"
+             style="padding:16px; border:1px solid var(--border-glass-light); border-left: 3px solid var(--accent-primary);">
+          <!-- Input Header Row -->
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:12px; padding-bottom:10px; border-bottom:1px solid var(--border-glass-light);">
+            <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+              <span style="font-weight:700; font-size:15px; color:var(--accent-primary);">
+                Input Case #{{ i + 1 }}
+              </span>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <div *ngFor="let state of getInputStatesArray(tc.input, getInputQubitsCount()); let idx = index"
+                     style="display:inline-flex; align-items:center; gap:4px;">
+                  <span style="font-size:12px; font-weight:600; color:var(--text-secondary);">q{{ inputQubitsIndicesList[idx] }}:</span>
+                  <button class="bit-badge input-bit" [class.bit-one]="state !== '0'"
+                          [title]="'Click to toggle input q' + inputQubitsIndicesList[idx] + ' (0, 1)'"
+                          (click)="toggleBit(tc, 'input', idx)">{{ state }}</button>
+                </div>
+              </div>
+            </div>
+
+            <div style="display:flex; align-items:center; gap:12px;">
+              <span [style.color]="getHybridInputProbability(tc) > 100 ? '#ef4444' : (getHybridInputProbability(tc) === 100 ? '#10b981' : 'var(--text-secondary)')"
+                    style="font-size:13px; font-weight:700;">
+                Input #{{ i + 1 }} Outputs Sum: {{ getHybridInputProbability(tc) }}% / 100%
+              </span>
+              <button class="btn-quantum" style="padding:6px 12px; font-size:12px;" (click)="addHybridOutput(tc)">
+                <i class="fas fa-plus"></i> Add Output
+              </button>
+              <button class="btn-remove" (click)="removeTestCase(i)" title="Remove input case">
+                <i class="fas fa-trash"></i>
+              </button>
+            </div>
+          </div>
+
+          <!-- Outputs Table for this Input Case -->
+          <table style="width:100%; border-collapse:collapse; text-align:left;">
+            <thead>
+              <tr style="border-bottom: 1px solid var(--border-glass-light); color: var(--text-secondary);">
+                <th style="padding:6px 4px; width:40px; text-align:center; font-size:13px;">Out #</th>
+                <th *ngFor="let idx of outputQubitsIndicesList"
+                    style="padding:6px 4px; text-align:center; font-size:13px; color:#0ea5e9;">q{{ idx }}</th>
+                <th style="padding:6px 4px; text-align:center; width:180px; font-size:13px;">Expected Probability (%)</th>
+                <th style="padding:6px 4px; text-align:center; width:70px; font-size:13px;">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr *ngFor="let outItem of tc.outputs; let outIdx = index">
+                <td style="padding:6px 4px; text-align:center; font-weight:600; font-size:14px;">{{ outIdx + 1 }}</td>
+                <td *ngFor="let bit of getBitsArray(outItem.expected, getOutputQubitsCount()); let bitIdx = index"
+                    style="padding:4px; text-align:center;">
+                  <button class="bit-badge output-bit" [class.bit-one]="bit === 1"
+                          [title]="'Output Qubit q' + outputQubitsIndicesList[bitIdx]"
+                          (click)="toggleHybridOutputBit(outItem, bitIdx)">{{ bit }}</button>
+                </td>
+                <td style="padding:4px; text-align:center;">
+                  <div style="display:inline-flex; align-items:center; gap:8px;">
+                    <input type="number" class="glass-input"
+                           [(ngModel)]="outItem.probability"
+                           (ngModelChange)="onProbabilityChange()"
+                           min="0" max="100" step="0.5"
+                           style="width:110px; text-align:center; font-weight:700; font-size:14px; padding:4px 8px;">
+                    <span style="font-weight:600;">%</span>
+                  </div>
+                </td>
+                <td style="padding:6px 4px; text-align:center;">
+                  <button class="btn-remove" (click)="removeHybridOutput(tc, outIdx)" title="Remove output branch">
+                    <i class="fas fa-times"></i>
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Global Hybrid Probability Summary (e.g. 4 inputs = 400% max, 100% per input) -->
+        <div class="prob-check" [class.prob-ok]="isHybridAllInputsValid()"
+             [class.prob-warn]="!isHybridAllInputsValid()">
+          <span>
+            Accumulated Probability ({{ testCases.length }} inputs &times; 100%):
+            <strong>{{ getHybridTotalProbability() }}% / {{ getHybridMaxProbability() }}%</strong>
+          </span>
+          <span *ngIf="!isHybridAllInputsValid()">
+            <i class="fas fa-exclamation-triangle"></i> Each individual input cannot exceed 100%
+          </span>
+          <span *ngIf="isHybridAllInputsValid() && getHybridTotalProbability() === getHybridMaxProbability()">
+            <i class="fas fa-check-circle"></i> Ready (100% complete coverage on all {{ testCases.length }} inputs)
+          </span>
+          <span *ngIf="isHybridAllInputsValid() && getHybridTotalProbability() < getHybridMaxProbability()">
             <i class="fas fa-info-circle"></i> Ready (Partial coverage; unspecified outcomes ignored)
           </span>
         </div>
@@ -341,6 +461,140 @@
               </tr>
             </tbody>
           </table>
+        </div>
+
+        <!-- Hybrid Results (Per-Input Stochastic Distribution & Verdicts) -->
+        <div *ngIf="testSuiteType === 'HYBRID'">
+          <div class="deterministic-summary-bar" style="margin-bottom: 16px;">
+            <div class="summary-metric-card">
+              <div class="circular-gauge-container">
+                <svg class="gauge-svg" viewBox="0 0 36 36">
+                  <path class="gauge-bg"
+                    d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
+                  <path class="gauge-progress"
+                    [style.strokeDasharray]="getHybridPassRate() + ', 100'"
+                    d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
+                </svg>
+                <div class="gauge-text">
+                  <span class="gauge-percentage">{{ getHybridPassRate() }}%</span>
+                  <span class="gauge-label">Passed</span>
+                </div>
+              </div>
+              <div class="summary-details">
+                <h4 style="margin: 0 0 4px 0; font-size: 16px;">Hybrid Execution Summary</h4>
+                <p style="margin: 0; font-size: 13px; color: var(--text-secondary);">
+                  Passed <strong style="color: var(--accent-primary);">{{ getHybridPassCount() }}</strong> out of
+                  <strong>{{ hybridResults.length }}</strong> input distributions (&plusmn;{{ errorRange }}% tolerance)
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div style="display:flex; flex-direction:column; gap:16px;">
+            <div *ngFor="let hRes of hybridResults; let i = index" class="glass-panel"
+                 style="padding:16px; border:1px solid var(--border-glass-light);">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+                <div style="display:flex; align-items:center; gap:10px;">
+                  <span style="font-weight:700; font-size:14px;">INPUT-{{ i + 1 | number:'2.0-0' }}:</span>
+                  <div class="qubit-badge-row">
+                    <span *ngFor="let bit of hRes.input" class="qubit-bit-badge input" [class.bit-one]="bit === 1">
+                      {{ bit }}
+                    </span>
+                  </div>
+                </div>
+                <span class="det-badge" [class.badge-pass]="hRes.verdict" [class.badge-fail]="!hRes.verdict">
+                  {{ hRes.verdict ? 'PASS' : 'FAIL' }}
+                </span>
+              </div>
+
+              <table style="width:100%; border-collapse:collapse; font-size:13px;">
+                <thead>
+                  <tr style="border-bottom: 1px solid var(--border-glass-light); text-align:left;">
+                    <th style="padding:8px;">Output (Bits)</th>
+                    <th style="padding:8px;">Hits</th>
+                    <th style="padding:8px;">Frequency (%)</th>
+                    <th style="padding:8px;">Expected (%)</th>
+                    <th style="padding:8px; text-align:center;">Verdict</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr *ngFor="let res of hRes.percentages"
+                      [class.row-unspecified]="res.expected_percent === null"
+                      style="border-bottom: 1px solid rgba(255,255,255,0.05);">
+                    <td style="padding:8px;" class="code-font">{{ res.output.join(',') }}</td>
+                    <td style="padding:8px;">{{ res.counts }}</td>
+                    <td style="padding:8px;">{{ res.percent }}%</td>
+                    <td style="padding:8px;">{{ res.expected_percent !== null ? res.expected_percent + '% (±' + errorRange + '%)' : 'Not in test' }}</td>
+                    <td style="padding:8px; text-align:center;">
+                      <span [style.background-color]="res.expected_percent === null ? '#64748b' : (res.ok ? '#10b981' : '#ef4444')"
+                            style="color:white; padding:2px 6px; border-radius:4px; font-size:11px; font-weight:600;">
+                        {{ res.expected_percent === null ? 'UNSPECIFIED' : (res.ok ? 'OK' : 'FAIL') }}
+                      </span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+
+              <!-- Visual Bar Chart per Input Case -->
+              <div class="chart-container" style="margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border-glass-light);">
+                <div class="chart-legend" style="margin-bottom: 8px;">
+                  <div class="legend-item">
+                    <span class="legend-color expected-legend"></span>
+                    <span>Expected</span>
+                  </div>
+                  <div class="legend-item">
+                    <span class="legend-color received-legend-ok"></span>
+                    <span>Received (Pass)</span>
+                  </div>
+                  <div class="legend-item">
+                    <span class="legend-color received-legend-fail"></span>
+                    <span>Received (Fail)</span>
+                  </div>
+                  <div class="legend-item">
+                    <span class="legend-color received-legend-unspecified"></span>
+                    <span>Received (Unspecified)</span>
+                  </div>
+                </div>
+
+                <div class="vertical-chart">
+                  <div class="chart-y-axis">
+                    <span>100%</span>
+                    <span>75%</span>
+                    <span>50%</span>
+                    <span>25%</span>
+                    <span>0%</span>
+                  </div>
+                  <div class="chart-plot-area">
+                    <div class="x-axis-title">Output:</div>
+                    <div class="chart-grid-lines">
+                      <div class="grid-line"></div>
+                      <div class="grid-line"></div>
+                      <div class="grid-line"></div>
+                      <div class="grid-line"></div>
+                      <div class="grid-line"></div>
+                    </div>
+                    <div class="chart-columns">
+                      <div *ngFor="let res of hRes.percentages" class="chart-column" [class.col-unspecified]="res.expected_percent === null">
+                        <div class="bars-group">
+                          <div class="v-bar expected"
+                               *ngIf="res.expected_percent !== null && res.expected_percent > 0"
+                               [style.height.%]="res.expected_percent">
+                            <span class="v-bar-tooltip">Expected: {{ res.expected_percent }}%</span>
+                          </div>
+                          <div class="v-bar received"
+                               [ngClass]="res.expected_percent === null ? 'unspecified' : (res.ok ? 'ok' : 'fail')"
+                               [style.height.%]="res.percent">
+                            <span class="v-bar-tooltip">Received: {{ res.percent }}%</span>
+                          </div>
+                        </div>
+                        <div class="x-axis-label">{{ res.output.join('') }}</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 

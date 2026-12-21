@@ -62,27 +62,6 @@ export class HomeComponent implements OnInit {
         { state: '0', pct: 0 },
         { state: '1', pct: 100 }
       ]
-    },
-    mutation: {
-      type: 'Análisis de Mutación',
-      name: 'Evaluación de Robustez de la Suite',
-      description: 'Mide la efectividad de los casos de prueba inyectando fallos lógicos sutiles en el circuito (ej. cambiar compuertas o alterar conexiones). Si la suite detecta la diferencia entre el comportamiento del mutante y el circuito correcto, el mutante es catalogado como KILLED.',
-      code: `from qiskit import QuantumCircuit\n\n# original: qc.h(0); qc.cx(0, 1)\n# mutant:   qc.id(0); qc.cx(0, 1) # Fallo de compuerta omitida\n\ndef create_mutated_circuit():\n    qc = QuantumCircuit(2)\n    qc.id(0) # Inyección de mutante\n    qc.cx(0, 1)\n    return qc\n`,
-      quirkCode: { cols: [["H"], ["•", "X"]] },
-      qubits: 2,
-      inputQubits: '0,1',
-      outputQubits: '0,1',
-      testConfig: {
-        type: 'CICLO DE MUTACIÓN',
-        shots: 1024,
-        tolerance: 'Ejecución Mutante',
-        expectations: 'Mutantes: 3 | Muertos: 2 | Supervivientes: 1'
-      },
-      probabilities: [
-        { state: 'Mutante: Quitar H', pct: 100, killed: true },
-        { state: 'Mutante: Quitar CNOT', pct: 100, killed: true },
-        { state: 'Mutante: Cambio de Fase', pct: 0, killed: false }
-      ]
     }
   };
 
@@ -122,12 +101,8 @@ export class HomeComponent implements OnInit {
   }
 
   launchPreset(key: string) {
-    const preset = (this.presets as any)[key];
-    if (!preset) return;
-
-    // Use Bell state for stochastic/mutation presets, and X gate for deterministic preset
-    const presetKey = key === 'mutation' ? 'stochastic' : key;
-    const activePresetData = (this.presets as any)[presetKey];
+    const activePresetData = (this.presets as any)[key];
+    if (!activePresetData) return;
 
     // Create project container
     const project = new Project(crypto.randomUUID(), activePresetData.type + " Project");
@@ -162,7 +137,7 @@ export class HomeComponent implements OnInit {
       const suite = new TestSuite();
       suite.error_range = 5.0;
 
-      if (presetKey === 'stochastic') {
+      if (key === 'stochastic') {
         const tc = new Stochastic();
         tc.entryIndexes = activePresetData.inputQubits.split(',').map((x: string) => parseInt(x));
         tc.outputIndexes = activePresetData.outputQubits.split(',').map((x: string) => parseInt(x));
@@ -213,6 +188,10 @@ export class HomeComponent implements OnInit {
   }
 
   navigateToLogin(): void {
+    if (!environment.production) {
+      this.manager.requestLoginModal();
+      return;
+    }
     window.location.href = environment.loginUrl;
   }
 }

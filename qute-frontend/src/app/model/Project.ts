@@ -1,15 +1,12 @@
 import { QProgram } from "./QProgram";
-import { MutantCycle } from "./MutantCycle";
 import { ProjectNote } from "./ProjectNote";
 import { TestSuite } from "./TestSuite";
 
 export class Project {
 
-
     id?: string = crypto.randomUUID();
     name: string = "";
     qProgram: QProgram = new QProgram();
-    mutantCycles: MutantCycle[] = [];
     projectNotes: ProjectNote[] = [];
     testSuites: TestSuite[] = [];
 
@@ -42,7 +39,7 @@ export class Project {
         this._saved = true;
     }
 
-    constructor(id?: string, name?: string, qProgram?: QProgram, mutantCycles?: MutantCycle[], fromServer: boolean = false, projectNotes?: ProjectNote[], testSuites?: TestSuite[]) {
+    constructor(id?: string, name?: string, qProgram?: QProgram, fromServer: boolean = false, projectNotes?: ProjectNote[], testSuites?: TestSuite[]) {
         if (id) {
             this.id = id;
         }
@@ -51,9 +48,6 @@ export class Project {
         }
         if (qProgram) {
             this.qProgram = qProgram;
-        }
-        if (mutantCycles) {
-            this.mutantCycles = mutantCycles;
         }
         if (projectNotes) {
             this.projectNotes = projectNotes;
@@ -64,15 +58,6 @@ export class Project {
 
         // Si viene del servidor, está guardado; si es nuevo, no lo está
         this._saved = fromServer;
-    }
-
-    addMutantCycle(mutantCycle: MutantCycle) {
-        this.mutantCycles.push(mutantCycle)
-    }
-
-    getNextMutantCycleId(): number {
-        if (!this.mutantCycles || this.mutantCycles.length === 0) return 0;
-        return Math.max(...this.mutantCycles.map(mc => mc.id)) + 1;
     }
 
     getQubits(): number {
